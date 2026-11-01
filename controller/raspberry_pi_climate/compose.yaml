@@ -5,16 +5,19 @@ services:
     restart: unless-stopped
     extra_hosts:
       - "esp32-relay-01.local:${ESP32_HOST_IP:?Set ESP32_HOST_IP in .env}"
+      - "homenodes-terrace-cam-01.local:${CAMERA_HOST_IP:?Set CAMERA_HOST_IP in .env}"
     env_file:
       - .env
     environment:
       SAMPLE_INTERVAL_SECONDS: "60"
       JSONL_PATH: /data/readings.jsonl
       ESP32_CA_CERT: /certs/esp32-relay-cert.pem
+      CAMERA_CA_CERT: /certs/homenodes-terrace-cam-cert.pem
       SENSOR_NAME: Raumklima
     volumes:
       - ./data:/data
       - ./certs/esp32-relay-cert.pem:/certs/esp32-relay-cert.pem:ro
+      - ./certs/homenodes-terrace-cam-cert.pem:/certs/homenodes-terrace-cam-cert.pem:ro
 
   https:
     image: caddy:2-alpine

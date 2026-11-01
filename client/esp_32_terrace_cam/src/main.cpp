@@ -329,7 +329,28 @@ bool uploadJpeg(const camera_fb_t* frame, uint32_t batch, uint8_t imageIndex,
   client.setCACert(IMAGE_UPLOAD_CA_CERTIFICATE_PEM);
   client.setTimeout(IMAGE_UPLOAD_TIMEOUT_MS);
   client.setHandshakeTimeout(15);
-  if (!client.connect(IMAGE_UPLOAD_HOST, 443)) {
+  const String uploadHost = IMAGE_UPLOAD_HOST;
+  const String mdnsSuffix = ".local";
+  bool connected = false;
+  if (uploadHost.endsWith(mdnsSuffix)) {
+    if (!mdnsStarted) {
+      error = "mDNS is unavailable for the local image endpoint";
+      return false;
+    }
+    const String mdnsName =
+        uploadHost.substring(0, uploadHost.length() - mdnsSuffix.length());
+    const IPAddress address = MDNS.queryHost(mdnsName, 5000);
+    if (address == IPAddress()) {
+      error = "Could not resolve local image endpoint with mDNS";
+      return false;
+    }
+    connected = client.connect(address, 443, IMAGE_UPLOAD_HOST,
+                               IMAGE_UPLOAD_CA_CERTIFICATE_PEM, nullptr,
+                               nullptr);
+  } else {
+    connected = client.connect(IMAGE_UPLOAD_HOST, 443);
+  }
+  if (!connected) {
     error = "Could not establish verified HTTPS connection to image endpoint";
     return false;
   }

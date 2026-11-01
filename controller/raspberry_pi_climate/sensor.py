@@ -135,6 +135,56 @@ def decode_status_response(response: bytes) -> dict[str, object]:
     }
 
 
+def decode_environment_status(payload: object) -> dict[str, float]:
+    if not isinstance(payload, dict):
+        raise RuntimeError("ESP32 camera status response must be a JSON object")
+    sensors = payload.get("sensors")
+    if not isinstance(sensors, list):
+        raise RuntimeError("ESP32 camera status response has no sensors array")
+
+    sensor = next(
+        (
+            item
+            for item in sensors
+            if isinstance(item, dict) and item.get("id") == "terrace-climate"
+        ),
+        None,
+    )
+    if sensor is None:
+        sensor = next(
+            (
+                item
+                for item in sensors
+                if isinstance(item, dict) and item.get("type") == "DHT20"
+            ),
+            None,
+        )
+    if sensor is None:
+        raise RuntimeError("ESP32 camera status response has no DHT20 sensor")
+    if sensor.get("status") != "on":
+        raise RuntimeError("ESP32 camera DHT20 sensor has no fresh reading")
+
+    temperature = sensor.get("temperatureC")
+    humidity = sensor.get("relativeHumidityPercent")
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+    ):
+        raise RuntimeError("ESP32 camera returned an invalid temperature")
+    if (
+        isinstance(humidity, bool)
+        or not isinstance(humidity, (int, float))
+        or not math.isfinite(humidity)
+        or not 0 <= humidity <= 100
+    ):
+        raise RuntimeError("ESP32 camera returned an invalid relative humidity")
+    return {
+        "temperatureC": float(temperature),
+        "humidityPercent": float(humidity),
+    }
+
+
 class Esp32ClimateApi:
     def __init__(
         self,
@@ -186,20 +236,24 @@ class Esp32ClimateApi:
                 timeout=self.timeout_seconds,
                 context=self.tls_context,
             ) as response:
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"ESP32 status API returned HTTP {response.status}"
-                    )
+                status_code = response.status
                 body = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
+            try:
+                payload = json.loads(error.read(MAX_RESPONSE_BYTES + 1))
+                message = payload.get("error", f"HTTP {error.code}")
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                message = f"HTTP {error.code}"
             raise RuntimeError(
-                f"ESP32 status API returned HTTP {error.code}"
+                f"ESP32 API rejected the request: {message}"
             ) from error
         except URLError as error:
             raise RuntimeError(f"ESP32 status API request failed: {error.reason}") from error
 
         if len(body) > MAX_RESPONSE_BYTES:
             raise RuntimeError("ESP32 status response exceeds the 64 KiB limit")
+        if not 200 <= status_code < 300:
+            raise RuntimeError(f"ESP32 API returned HTTP {status_code}")
         try:
             payload = json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -211,8 +265,28 @@ class Esp32ClimateApi:
         return payload
 
     def read(self) -> dict[str, object]:
-        payload = self._request_json(self.status_url)
+        payload = self.read_status()
         return self._decode_payload(payload)
+
+    def read_status(self) -> dict[str, object]:
+        return self._request_json(self.status_url)
+
+    def request(
+        self, path: str, method: str, body: dict[str, object]
+    ) -> dict[str, object]:
+        if path not in {"/api/v1/relay", "/api/v1/settings"} or method != "POST":
+            raise ValueError("Unsupported climate-controller API method")
+        parsed_url = urlsplit(self.status_url)
+        url = urlunsplit(
+            (parsed_url.scheme, parsed_url.netloc, path, "", "")
+        )
+        return self._request_json(
+            url,
+            method=method,
+            body=json.dumps(body, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            ),
+        )
 
     @staticmethod
     def _decode_payload(payload: dict[str, object]) -> dict[str, object]:

@@ -37,9 +37,9 @@ wire must be moved to GPIO 27 before that firmware is flashed.
 ## Local configuration and certificates
 
 Copy `secrets_template.h` to `secrets.h`; the latter is ignored by Git.
-Configure the Wi-Fi network, a unique API password, upload endpoint credentials,
-and trusted CA certificate for `normal.bio`. Do not put real credentials or
-private keys in the template or commit them.
+Configure the Wi-Fi network, a unique API password, upload credentials, and
+the public CA certificate that signed the HTTPS certificate for `junge.local`.
+Do not put real credentials or private keys in the template or commit them.
 
 Create an HTTPS server certificate with `homenodes-terrace-cam-01.local` in
 its subject alternative name, matching `CLIENT_ID` in `secrets.h`. For example,
@@ -56,16 +56,15 @@ The certificate and private key are generated locally in the ignored
 `secrets.h` for this device. Keep the private key private. Copy only the public
 server certificate to any API client that needs to verify this ESP32.
 
-For outbound uploads, place the trusted root CA for the HTTPS certificate used
-by `normal.bio` in `IMAGE_UPLOAD_CA_CERTIFICATE_PEM`. Do not paste the web
-server's CRT/leaf certificate there: it is not a CA certificate and cannot
-validate the chain. The current `normal.bio` chain is Let's Encrypt `YE1`,
-issued by `Root YE`; the matching public root is available from
-<https://letsencrypt.org/certs/gen-y/root-ye.pem>. Recheck the live chain if the
-provider renews or changes its issuer. Certificate validation must remain
-enabled; the firmware deliberately does not use `setInsecure()`. The upload
-endpoint must accept `multipart/form-data` with a JPEG file field named `image`
-and HTTP Basic Authentication.
+For outbound uploads, set `IMAGE_UPLOAD_HOST` to `junge.local`,
+`IMAGE_UPLOAD_PATH` to `/api/v1/camera/image`, and use the same upload username
+and password configured in the Pi's `.env`. Place the Pi's public CA
+certificate (`certs/ca.crt`) in `IMAGE_UPLOAD_CA_CERTIFICATE_PEM`. Do not paste
+the HTTPS server's CRT/leaf certificate there; it is not a CA certificate and
+cannot validate the chain. The upload route accepts `multipart/form-data` with
+a JPEG file field named `image` and HTTP Basic Authentication. Certificate
+validation must remain enabled; the firmware deliberately does not use
+`setInsecure()`.
 
 ## Build and flash
 

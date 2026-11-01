@@ -19,13 +19,43 @@ from sensor import (
     MAX_TARGET_TEMPERATURE_C,
     MIN_TARGET_TEMPERATURE_C,
     Esp32ClimateApi,
+    decode_environment_status,
 )
+from app_cam import (
+    MAX_IMAGE_BYTES,
+    MAX_MULTIPART_OVERHEAD_BYTES,
+    camera_api,
+)
+from camera_client import DeviceApiError, Esp32CameraApi
 
 
 LOG = logging.getLogger("homenodes.climate")
 MAX_RECORDS = 10_000
 COMPACTION_BATCH = 1_000
 GRAPH_RANGES_HOURS = {1, 6, 24, 168, 720}
+CLIENT_DEFINITIONS = (
+    {
+        "id": "esp32-relay-01",
+        "name": "Raumklima und Heizung",
+        "description": "Temperatur, Luftfeuchtigkeit, Akku und Heizungsrelais",
+        "fallbackMethods": [
+            {"method": "GET", "path": "/api/v1/status"},
+            {"method": "POST", "path": "/api/v1/relay"},
+            {"method": "POST", "path": "/api/v1/settings"},
+        ],
+    },
+    {
+        "id": "homenodes-terrace-cam-01",
+        "name": "Terrassenkamera",
+        "description": "Kamera, Bewegung, Licht und Außensensor",
+        "fallbackMethods": [
+            {"method": "GET", "path": "/api/v1/status"},
+            {"method": "POST", "path": "/api/v1/light"},
+            {"method": "POST", "path": "/api/v1/camera"},
+            {"method": "POST", "path": "/api/v1/camera/capture"},
+        ],
+    },
+)
 
 
 class Sensor(Protocol):
@@ -204,21 +234,34 @@ def create_app(
     jsonl_path: str | None = None,
     sensor_name: str | None = None,
     store: JsonLinesStore | None = None,
+    camera_store: JsonLinesStore | None = None,
 ) -> Flask:
     jsonl_path = jsonl_path or os.environ.get(
         "JSONL_PATH", "/data/readings.jsonl"
     )
     sensor_name = sensor_name or os.environ.get("SENSOR_NAME", "Raumklima")
     store = store or JsonLinesStore(jsonl_path)
+    camera_jsonl_path = os.environ.get(
+        "CAMERA_JSONL_PATH",
+        str(Path(jsonl_path).with_name("camera-readings.jsonl")),
+    )
+    camera_store = camera_store or JsonLinesStore(camera_jsonl_path)
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = (
+        MAX_IMAGE_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+    )
+    app.register_blueprint(camera_api)
     state = ClimateState()
     latest = store.latest()
     if latest is not None and isinstance(latest.get("heater"), dict):
         state.update_heater(latest["heater"])
     app.config["JSONL_PATH"] = jsonl_path
+    app.config["CAMERA_JSONL_PATH"] = camera_jsonl_path
     app.config["SENSOR_NAME"] = sensor_name
     app.extensions["climate_state"] = state
     app.extensions["climate_store"] = store
+    app.extensions["camera_store"] = camera_store
+    app.extensions["client_apis"] = {}
 
     @app.get("/")
     def dashboard():
@@ -246,6 +289,91 @@ def create_app(
             }
         )
 
+    @app.get("/api/v1/clients")
+    def clients():
+        configured_apis = app.extensions["client_apis"]
+        results = []
+        for definition in CLIENT_DEFINITIONS:
+            device_api = configured_apis.get(definition["id"])
+            result = {
+                **definition,
+                "status": "error",
+                "data": None,
+                "lastError": None,
+            }
+            if device_api is None:
+                result["lastError"] = "Client API ist nicht konfiguriert"
+            else:
+                try:
+                    data = device_api.read_status()
+                    device_status = data.get("client")
+                    if not isinstance(device_status, dict):
+                        raise RuntimeError(
+                            "Client status response has no client object"
+                        )
+                    result["data"] = data
+                    result["status"] = device_status.get("status", "unknown")
+                    methods = device_status.get("methods")
+                    result["methods"] = (
+                        methods if isinstance(methods, list)
+                        else definition["fallbackMethods"]
+                    )
+                    if result["status"] == "error":
+                        result["lastError"] = device_status.get(
+                            "statusReason", "Gerät meldet einen Fehler"
+                        )
+                except (OSError, RuntimeError, ValueError) as error:
+                    result["lastError"] = str(error)
+                    LOG.warning(
+                        "Could not read client %s status: %s",
+                        definition["id"],
+                        error,
+                    )
+            result.setdefault("methods", definition["fallbackMethods"])
+            results.append(result)
+        return jsonify({"clients": results})
+
+    @app.post("/api/v1/clients/<client_id>/method")
+    def invoke_client_method(client_id: str):
+        definition = next(
+            (item for item in CLIENT_DEFINITIONS if item["id"] == client_id),
+            None,
+        )
+        if definition is None:
+            return jsonify({"error": "Unknown client"}), 404
+        if not request.is_json:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) - {
+            "method",
+            "path",
+            "body",
+        } or not {"method", "path"} <= set(payload):
+            return jsonify(
+                {"error": "Provide method, path, and optional body"}
+            ), 400
+
+        method = payload["method"]
+        path = payload["path"]
+        body = payload.get("body")
+        if not isinstance(method, str) or not isinstance(path, str):
+            return jsonify({"error": "method and path must be strings"}), 400
+        if method != "POST" or not _valid_client_method(client_id, path, body):
+            return jsonify({"error": "Unsupported method, path, or request body"}), 400
+
+        device_api = app.extensions["client_apis"].get(client_id)
+        if device_api is None:
+            return jsonify({"error": "Client API is not configured"}), 503
+        try:
+            result = device_api.request(path, method, body)
+        except DeviceApiError as error:
+            LOG.warning("Client method %s %s failed: %s", method, path, error)
+            return jsonify({"error": str(error)}), error.status_code
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.warning("Client method %s %s failed: %s", method, path, error)
+            return jsonify({"error": str(error)}), 502
+        return jsonify(result)
+
     @app.get("/api/v1/readings")
     def readings():
         try:
@@ -255,12 +383,20 @@ def create_app(
         if hours not in GRAPH_RANGES_HOURS:
             return jsonify({"error": "hours must be one of 1, 6, 24, 168, or 720"}), 400
 
+        client_id = request.args.get("clientId", "esp32-relay-01")
+        if client_id == "esp32-relay-01":
+            selected_store = store
+        elif client_id == "homenodes-terrace-cam-01":
+            selected_store = camera_store
+        else:
+            return jsonify({"error": "Unknown clientId"}), 400
+
         start_time = time.time() - hours * 60 * 60
         return jsonify(
             {
                 "hours": hours,
                 "retainedRecords": MAX_RECORDS,
-                "points": store.since(start_time),
+                "points": selected_store.since(start_time),
             }
         )
 
@@ -303,6 +439,61 @@ def create_app(
         return jsonify({"heater": heater})
 
     return app
+
+
+def _valid_client_method(
+    client_id: str, path: str, body: object
+) -> bool:
+    if client_id == "esp32-relay-01":
+        if path == "/api/v1/relay":
+            return (
+                isinstance(body, dict)
+                and set(body) == {"state"}
+                and isinstance(body["state"], str)
+                and body["state"] in {"on", "off"}
+            )
+        if path != "/api/v1/settings" or not isinstance(body, dict):
+            return False
+        if len(body) != 1:
+            return False
+        if "targetTemperatureC" in body:
+            value = body["targetTemperatureC"]
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and MIN_TARGET_TEMPERATURE_C <= value <= MAX_TARGET_TEMPERATURE_C
+            )
+        return (
+            len(body) == 1
+            and next(iter(body)) in {"heaterEnabled", "apiLoggingEnabled"}
+            and isinstance(next(iter(body.values())), bool)
+        )
+
+    if client_id == "homenodes-terrace-cam-01":
+        if path == "/api/v1/camera/capture":
+            return body is None
+        if path == "/api/v1/camera":
+            return (
+                isinstance(body, dict)
+                and set(body) == {"mode"}
+                and isinstance(body["mode"], str)
+                and body["mode"] in {"off", "auto"}
+            )
+        if path != "/api/v1/light" or not isinstance(body, dict):
+            return False
+        if body == {"mode": "off"} or body == {"mode": "auto"}:
+            return True
+        duration = body.get("durationMinutes")
+        return (
+            set(body) == {"mode", "durationMinutes"}
+            and isinstance(body.get("mode"), str)
+            and body["mode"] == "on"
+            and isinstance(duration, int)
+            and not isinstance(duration, bool)
+            and 1 <= duration <= 60
+        )
+    return False
 
 
 def run_sensor_loop(
@@ -364,6 +555,40 @@ def run_sensor_loop(
             return
 
 
+def run_camera_sensor_loop(
+    camera_api_client: Esp32CameraApi,
+    store: JsonLinesStore,
+    interval_seconds: float,
+    stop_event: threading.Event,
+) -> None:
+    next_sample_at = time.monotonic()
+    while not stop_event.is_set():
+        try:
+            measurement = decode_environment_status(camera_api_client.read_status())
+            sampled_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            store.append(
+                {
+                    "sampledAt": sampled_at,
+                    "temperatureC": measurement["temperatureC"],
+                    "humidityPercent": measurement["humidityPercent"],
+                    "batteryVoltageV": None,
+                }
+            )
+            LOG.info(
+                "Recorded terrace temperature %.2f C and humidity %.2f%% at %s",
+                measurement["temperatureC"],
+                measurement["humidityPercent"],
+                sampled_at,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error("Terrace-camera sampling failed: %s", error)
+
+        next_sample_at += interval_seconds
+        delay = max(0.0, next_sample_at - time.monotonic())
+        if stop_event.wait(delay):
+            return
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -407,20 +632,64 @@ def main() -> None:
         ),
     )
     app.extensions["climate_sensor"] = sensor
-    stop_event = threading.Event()
-    sampler = threading.Thread(
-        target=run_sensor_loop,
-        args=(sensor, store, state, interval_seconds, stop_event),
-        name="climate-sampler",
-        daemon=True,
+    app.extensions["client_apis"]["esp32-relay-01"] = sensor
+
+    camera_settings = (
+        os.environ.get("CAMERA_STATUS_URL"),
+        os.environ.get("CAMERA_API_USER"),
+        os.environ.get("CAMERA_API_PASSWORD"),
     )
-    sampler.start()
+    if all(camera_settings):
+        app.extensions["client_apis"]["homenodes-terrace-cam-01"] = (
+            Esp32CameraApi(
+                status_url=camera_settings[0],
+                username=camera_settings[1],
+                password=camera_settings[2],
+                ca_certificate_path=os.environ.get(
+                    "CAMERA_CA_CERT", "/certs/homenodes-terrace-cam-cert.pem"
+                ),
+            )
+        )
+    else:
+        LOG.error(
+            "Terrace-camera client API is not configured; set "
+            "CAMERA_STATUS_URL, CAMERA_API_USER, and CAMERA_API_PASSWORD"
+        )
+    stop_event = threading.Event()
+    samplers = [
+        threading.Thread(
+            target=run_sensor_loop,
+            args=(sensor, store, state, interval_seconds, stop_event),
+            name="climate-sampler",
+            daemon=True,
+        )
+    ]
+    camera_api_client = app.extensions["client_apis"].get(
+        "homenodes-terrace-cam-01"
+    )
+    if camera_api_client is not None:
+        samplers.append(
+            threading.Thread(
+                target=run_camera_sensor_loop,
+                args=(
+                    camera_api_client,
+                    app.extensions["camera_store"],
+                    interval_seconds,
+                    stop_event,
+                ),
+                name="terrace-camera-sampler",
+                daemon=True,
+            )
+        )
+    for sampler in samplers:
+        sampler.start()
     LOG.info("Starting climate dashboard on internal port 8000")
     try:
         serve(app, host="0.0.0.0", port=8000, threads=4)
     finally:
         stop_event.set()
-        sampler.join(timeout=interval_seconds + 1)
+        for sampler in samplers:
+            sampler.join(timeout=interval_seconds + 1)
 
 
 if __name__ == "__main__":

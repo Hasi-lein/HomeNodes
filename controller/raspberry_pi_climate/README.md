@@ -3,12 +3,25 @@
 This Dockerized Python client polls the ESP32 relay's authenticated HTTPS
 status endpoint once per minute, reads its fresh DHT20 temperature,
 relative-humidity and battery-voltage values, and appends timestamped
-measurements to a JSON Lines file. It serves an HTTPS browser dashboard with a
-hoverable graph for temperature, humidity and battery voltage. The Pi does not
-connect to the sensor over I²C.
+measurements to a JSON Lines file. It serves an HTTPS browser dashboard that
+opens on the client list; each expanded client card contains its current
+readings, controls and history graph. The Pi does not connect to the sensor over
+I²C.
 
 The target is a Raspberry Pi 3B running 32-bit Raspberry Pi OS. The dashboard
 is available on the local network at `https://junge.local`.
+
+## Connect to the Pi over SSH
+
+From the HomeNodes Mac, connect with the dedicated private key:
+
+```sh
+ssh -o IdentitiesOnly=yes -i ~/.ssh/homenodes_junge junge@junge.local
+```
+
+Use `homenodes_junge` (the private key), not `homenodes_junge.pub`. The key
+was created without a passphrase, so this command should not ask for one. The
+Pi account is `junge`; `junge.local` is its hostname on the home network.
 
 ## Install Docker on the Pi
 
@@ -105,10 +118,16 @@ docker compose logs -f
 The Python service polls the ESP32 once per minute. It logs API, TLS, stale
 sensor and JSON errors explicitly and does not record a failed sample. The
 chart's hover tooltip shows the Pi's UTC request time and the returned
-temperature and humidity. The dashboard also shows the latest fresh battery
-voltage reported by the ESP32. The heater panel shows the physical relay state,
-automatic-control permission and ESP32 control reason. Its target-temperature
-form changes the ESP32's persistent setpoint; accepted values are 5–35 °C.
+temperature and humidity. The dashboard lists the configured ESP32 clients.
+Each client's expandable card includes its graph; the terrace-camera card also
+shows the latest temperature and humidity. The camera's DHT20 is polled once
+per minute and valid readings are stored independently from the room-climate
+history. Expand a client to inspect its complete status response and use the
+methods it advertises. The climate controller supports heater permission and
+target-temperature controls; the terrace camera supports light modes,
+automatic/manual capture, and an image gallery served from the Pi. The dashboard
+also shows the latest fresh battery voltage reported by the climate ESP32.
+Accepted temperature targets are 5–35 °C.
 The API credentials stay on the Pi and are never sent to the browser.
 The battery tile remains `—` until the ESP32 is running firmware that includes
 the battery-voltage sensor in its status response.
@@ -123,6 +142,27 @@ card writes, the file is compacted atomically in batches: it can grow by up to
 1,000 entries past the retention target before it is rewritten with the newest
 10,000. At a one-minute interval, the archive holds about seven days of
 history.
+Terrace-camera measurements are stored separately in
+`data/camera-readings.jsonl`, with the same 10,000-record retention limit.
+Charts inside a client card are loaded only while that card is expanded.
+
+For terrace-camera uploads, set `CAMERA_UPLOAD_USERNAME` and
+`CAMERA_UPLOAD_PASSWORD` in the Pi's ignored `.env` file to the same values as
+`IMAGE_UPLOAD_HTTP_USER` and `IMAGE_UPLOAD_HTTP_PASSWORD` in the camera's local
+`secrets.h`. Configure the camera to send images directly to
+`https://junge.local/api/v1/camera/image`; trust the Pi's public local CA
+certificate (`certs/ca.crt`) in `IMAGE_UPLOAD_CA_CERTIFICATE_PEM`. The upload
+route requires HTTP Basic Authentication, accepts a JPEG multipart field named
+`image` (up to 10 MiB), and atomically stores each image in `data/camera/`.
+
+To display and control the terrace camera in the dashboard, also set
+`CAMERA_HOST_IP` to its reserved LAN address, `CAMERA_STATUS_URL` to
+`https://homenodes-terrace-cam-01.local/api/v1/status`, and
+`CAMERA_API_USER`/`CAMERA_API_PASSWORD` to the camera's `ESP_API_USER` and
+`ESP_API_PASSWORD`. Copy only `ESP_SERVER_CERTIFICATE_PEM` from the camera's
+local `secrets.h` into the ignored
+`certs/homenodes-terrace-cam-cert.pem`. The app uses that certificate and the
+reserved IP mapping to call the camera API over verified HTTPS.
 
 Useful commands:
 
@@ -138,12 +178,23 @@ docker compose down
 
 ## Dashboard and API
 
-- `/` — current room temperature/humidity and graphs for 1 hour, 6 hours,
+- `/` — expandable client cards with per-device graphs for 1 hour, 6 hours,
   24 hours, 7 days or 30 days.
 - `/api/v1/status` — app health and latest saved reading.
-- `/api/v1/readings?hours=24` — timestamped readings for a supported period.
+- `/api/v1/readings?hours=24` — room-climate readings for a supported period.
+- `/api/v1/readings?clientId=homenodes-terrace-cam-01&hours=24` — terrace
+  temperature and humidity history.
+- `/api/v1/clients` — live status, properties and advertised methods for
+  the room climate controller and terrace camera.
+- `POST /api/v1/clients/<client-id>/method` — invoke a validated, advertised
+  ESP32 method through the Pi.
+- `GET /api/v1/camera/images` — list the latest saved camera images.
+- `DELETE /api/v1/camera/images` — delete all saved JPEG images.
+- `DELETE /api/v1/camera/images/<filename>` — delete one saved JPEG image.
 - `POST /api/v1/heater/target` — update the persistent ESP32 setpoint with
   `{"targetTemperatureC":22.5}`.
+- `POST /api/v1/camera/image` — authenticated multipart JPEG upload from the
+  terrace camera; images are stored in `data/camera/`.
 
 The browser HTTPS certificate encrypts traffic and verifies the dashboard
 server after its CA is trusted. It does not authenticate users. Keep the
@@ -161,4 +212,4 @@ python3 -m unittest discover -s tests
 ```
 
 Tests cover ESP32 response parsing, stale/invalid sensor data, JSON Lines
-retention and API output.
+retention, camera image uploads, client status and validated client controls.

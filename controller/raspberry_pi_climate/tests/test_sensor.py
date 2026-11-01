@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from sensor import decode_status_response
+from sensor import decode_environment_status, decode_status_response
 
 
 def make_status(sensor):
@@ -33,6 +33,58 @@ def make_status(sensor):
 
 
 class Esp32StatusTests(unittest.TestCase):
+    def test_decodes_fresh_terrace_dht20_reading(self):
+        measurement = decode_environment_status(
+            {
+                "sensors": [
+                    {
+                        "id": "terrace-climate",
+                        "type": "DHT20",
+                        "status": "on",
+                        "temperatureC": 12.4,
+                        "relativeHumidityPercent": 74.48,
+                    }
+                ]
+            }
+        )
+
+        self.assertEqual(
+            measurement,
+            {"temperatureC": 12.4, "humidityPercent": 74.48},
+        )
+
+    def test_rejects_stale_terrace_dht20_reading(self):
+        with self.assertRaisesRegex(RuntimeError, "fresh reading"):
+            decode_environment_status(
+                {
+                    "sensors": [
+                        {
+                            "id": "terrace-climate",
+                            "type": "DHT20",
+                            "status": "off",
+                            "temperatureC": None,
+                            "relativeHumidityPercent": None,
+                        }
+                    ]
+                }
+            )
+
+    def test_rejects_invalid_terrace_humidity(self):
+        with self.assertRaisesRegex(RuntimeError, "relative humidity"):
+            decode_environment_status(
+                {
+                    "sensors": [
+                        {
+                            "id": "terrace-climate",
+                            "type": "DHT20",
+                            "status": "on",
+                            "temperatureC": 12.4,
+                            "relativeHumidityPercent": 101,
+                        }
+                    ]
+                }
+            )
+
     def test_decodes_fresh_dht20_reading(self):
         response = make_status(
             {

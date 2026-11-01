@@ -13,16 +13,16 @@
 #define ESP_API_PASSWORD "replace-with-a-long-unique-password"
 
 // The endpoint must accept multipart/form-data with a JPEG field named image.
-#define IMAGE_UPLOAD_HOST "replace-with-upload-server-hostname"
-#define IMAGE_UPLOAD_PATH "replace-with-upload-server-path"
+#define IMAGE_UPLOAD_HOST "junge.local"
+#define IMAGE_UPLOAD_PATH "/api/v1/camera/image"
 #define IMAGE_UPLOAD_HTTP_USER "replace-with-upload-username"
 #define IMAGE_UPLOAD_HTTP_PASSWORD "replace-with-upload-password"
 
-// Trusted root CA for IMAGE_UPLOAD_HOST, not the server's CRT/leaf certificate.
-// Check the endpoint's current chain before choosing a root CA.
+// Trusted root CA for IMAGE_UPLOAD_HOST; for junge.local, use the Pi's public
+// local CA certificate. Do not use the HTTPS server's leaf certificate.
 static const char IMAGE_UPLOAD_CA_CERTIFICATE_PEM[] = R"PEM(
 -----BEGIN CERTIFICATE-----
-replace with the trusted root CA certificate for normal.bio
+replace with the trusted CA certificate for junge.local
 -----END CERTIFICATE-----
 )PEM";
 
