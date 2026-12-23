@@ -17,6 +17,12 @@ Current projects:
   authenticated HTTPS status/control API.
 - [`esp_32_terrace_cam/`](esp_32_terrace_cam/) — AI-Thinker ESP32-CAM client
   for PIR-triggered lighting, climate readings and secure image uploads.
+- [`esp_32_radar_light/`](esp_32_radar_light/) — ESP32-WROOM-32 prototype
+  combining the Waveshare HMMD mmWave sensor, DHT20 and Grove M281 relay, with
+  scheduled light modes and an authenticated HTTPS API.
+- [`esp32_ir_relay_env_sensor/`](esp32_ir_relay_env_sensor/) — ESP32-WROOM-32
+  client combining a digital PIR motion sensor, DHT20 and Grove M281 relay,
+  with the same scheduled light modes, HTTPS API and mobile web interface.
 - [`node-red/`](node-red/) — Venus OS Node-RED flow serving current Victron
   battery voltage and inverter mode to clients.
 - [`tests/`](tests/) — REST Client `.http` requests for testing the ESP32 relay

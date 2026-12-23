@@ -1,7 +1,8 @@
 # ESP32 client API tests
 
-The `esp32_relay.http` and `esp32_terrace_cam.http` files contain Visual Studio
-Code REST Client requests for the ESP32 HTTPS APIs.
+The `esp32_relay.http`, `esp32_terrace_cam.http`, `esp32_radar_light.http` and
+`esp32_ir_relay_env_sensor.http` files contain Visual Studio Code REST Client
+requests for the ESP32 HTTPS APIs.
 
 1. Install the **REST Client** extension (`humao.rest-client`) if needed.
 2. Open `esp32_relay.http` and set `@host` to the ESP32's mDNS name or IP.
@@ -22,6 +23,15 @@ For the terrace camera, open `esp32_terrace_cam.http` and set the host when
 prompted. It covers status, timed/automatic/off light modes, automatic camera
 mode, and manual three-image capture. Manual capture returns `202 Accepted`;
 query status to check progress or upload errors.
+
+For the radar light client, open `esp32_radar_light.http` and set the hostname
+if you changed `CLIENT_ID`. It covers status, all four light modes, and
+persistent automatic-window settings.
+
+For the PIR relay environment client, open
+`esp32_ir_relay_env_sensor.http` and set the hostname if you changed
+`CLIENT_ID`. It covers status, all light modes, PIR control and persistent
+automatic settings.
 
 An `on` request only enables the automatic control; time, voltage, and
 Victron-mode and temperature requirements still apply. The relay itself always

@@ -1,0 +1,77 @@
+@host = homenodes-kueche-licht-sensoren.local
+@username = {{$prompt 'Radar light API username'}}
+@password = {{$prompt 'Radar light API password'}}
+
+### Read radar, climate sensor, light, clock and relay status
+# @name status
+GET https://{{host}}/api/v1/status
+Authorization: Basic {{username}} {{password}}
+Accept: application/json
+
+### Force light off, including during radar presence; persists across reboot
+# @name lightOff
+POST https://{{host}}/api/v1/light
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "mode": "off"
+}
+
+### Keep light on until another mode is selected; persists across reboot
+# @name lightOn
+POST https://{{host}}/api/v1/light
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "mode": "on"
+}
+
+### Keep light on for 15 minutes, then return to Auto
+# @name lightTimed
+POST https://{{host}}/api/v1/light
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "mode": "timed",
+  "durationMinutes": 15
+}
+
+### Enable radar-controlled light inside its schedule; persists across reboot
+# @name lightAuto
+POST https://{{host}}/api/v1/light
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "mode": "auto"
+}
+
+### Set automatic window to 06:00-22:00 Europe/Berlin
+# @name setAutomaticWindow
+POST https://{{host}}/api/v1/settings
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "autoStartHour": 6,
+  "autoEndHour": 22
+}
+
+### Set automatic run-on duration to 1 minute after presence ends
+# @name setAutomaticOnDuration
+POST https://{{host}}/api/v1/settings
+Authorization: Basic {{username}} {{password}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "automaticOnDurationMinutes": 1
+}

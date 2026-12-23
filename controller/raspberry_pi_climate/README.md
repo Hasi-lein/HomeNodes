@@ -8,7 +8,7 @@ opens on the client list; each expanded client card contains its current
 readings, controls and history graph. The Pi does not connect to the sensor over
 I²C.
 
-The target is a Raspberry Pi 3B running 32-bit Raspberry Pi OS. The dashboard
+The target is a Raspberry Pi running 64-bit Raspberry Pi OS. The dashboard
 is available on the local network at `https://junge.local`.
 
 ## Connect to the Pi over SSH
@@ -25,8 +25,7 @@ Pi account is `junge`; `junge.local` is its hostname on the home network.
 
 ## Install Docker on the Pi
 
-For Raspberry Pi OS 32-bit (`armv7l`), install Docker Engine using Docker's
-official convenience script:
+Install Docker Engine using Docker's official convenience script:
 
 ```sh
 curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
@@ -43,6 +42,24 @@ docker run --rm hello-world
 docker compose version
 ```
 
+## Copy the project code to the Pi
+
+The Docker commands above install Docker, not the HomeNodes application. Fetch
+the repository on the Pi before configuring or starting the app:
+
+```sh
+sudo apt update
+sudo apt install -y git rsync
+git clone https://github.com/Hasi-lein/HomeNodes.git /home/junge/HomeNodes
+cd /home/junge/HomeNodes/controller/raspberry_pi_climate
+```
+
+For later updates, run `git pull --ff-only` from `/home/junge/HomeNodes` and
+rebuild the app as described below. Only committed and pushed changes are
+available through GitHub; push local changes from the Mac before pulling them
+onto the Pi. Runtime files such as `.env`, `certs/` and `data/` are not stored
+in Git and must be configured or created separately.
+
 ## Configure the ESP32 API and HTTPS certificates
 
 The Pi polls `https://esp32-relay-01.local/api/v1/status` using the ESP32's
@@ -55,16 +72,22 @@ containers do not reliably resolve mDNS names, so Compose maps
 current DHCP address in the router and set that address in `.env`; update it
 there if the ESP32's address changes.
 
-Copy the ESP32's **public server certificate** from the Mac to the Pi. Run
-this on the Mac from the HomeNodes repository:
+Copy the ESP32's **public server certificate** from the Mac to the Pi. The
+`certs/` directory is ignored by Git, so create it on the Pi before copying.
+Run these commands on the Mac from the HomeNodes repository:
 
 ```sh
-scp client/esp_32_climate_controll/esp32-relay-cert.pem \
-  junge@junge:/home/junge/HomeNodes/controller/raspberry_pi_climate/certs/esp32-relay-cert.pem
+ssh -o IdentitiesOnly=yes -i ~/.ssh/homenodes_junge junge@junge.local \
+  'mkdir -p /home/junge/HomeNodes/controller/raspberry_pi_climate/certs'
+rsync -av -e 'ssh -o IdentitiesOnly=yes -i ~/.ssh/homenodes_junge' \
+  client/esp_32_climate_controll/esp32-relay-cert.pem \
+  junge@junge.local:/home/junge/HomeNodes/controller/raspberry_pi_climate/certs/
 ```
 
 The certificate file is local and ignored by Git; it must already exist in
-`client/esp_32_climate_controll/`. Do not copy the ESP32 private key.
+`client/esp_32_climate_controll/`. Do not copy the ESP32 private key. `rsync`
+can be reused in a deployment script to synchronize additional files; both the
+Mac and Pi need to have `rsync` installed.
 
 On the Pi, create the application configuration from the template:
 
@@ -164,6 +187,20 @@ local `secrets.h` into the ignored
 `certs/homenodes-terrace-cam-cert.pem`. The app uses that certificate and the
 reserved IP mapping to call the camera API over verified HTTPS.
 
+The terrace-camera gallery includes a YOLO button. In the default Compose
+configuration it is disabled. On a suitable 64-bit host, enable inference with
+the optional image stage:
+
+```sh
+docker compose -f compose.yaml -f compose.yolo.yaml up --build -d climate
+```
+
+This installs Ultralytics YOLO26n, which downloads its model on first use and
+caches it under `/data/home`. A Raspberry Pi 3B has limited memory and may run
+inference slowly or fail under load; a Pi 4 or stronger host is recommended.
+Ultralytics is AGPL-3.0 licensed; review its license before distributing this
+integration.
+
 Useful commands:
 
 ```sh
@@ -189,6 +226,9 @@ docker compose down
 - `POST /api/v1/clients/<client-id>/method` — invoke a validated, advertised
   ESP32 method through the Pi.
 - `GET /api/v1/camera/images` — list the latest saved camera images.
+- `POST /api/v1/camera/images/<filename>/recognize` — run YOLO, replace the
+  image with its annotated result and append detected class names to its
+  filename.
 - `DELETE /api/v1/camera/images` — delete all saved JPEG images.
 - `DELETE /api/v1/camera/images/<filename>` — delete one saved JPEG image.
 - `POST /api/v1/heater/target` — update the persistent ESP32 setpoint with

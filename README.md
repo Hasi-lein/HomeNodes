@@ -40,6 +40,9 @@ not yet been built or tested on hardware.
 - [`client/esp_32_terrace_cam/`](client/esp_32_terrace_cam/) — AI-Thinker
   ESP32-CAM client for terrace motion, switched lighting, climate readings and
   authenticated image uploads.
+- [`client/esp_32_radar_light/`](client/esp_32_radar_light/) — ESP32-WROOM-32
+  client combining a Waveshare HMMD mmWave sensor, DHT20 and a Grove M281
+  optocoupler relay, with scheduled light modes and an authenticated HTTPS API.
 - [`controller/raspberry_pi_climate/`](controller/raspberry_pi_climate/) —
   Dockerized Python app currently running on a Raspberry Pi 3B; logs room
   climate and battery voltage to JSON Lines and provides a local browser

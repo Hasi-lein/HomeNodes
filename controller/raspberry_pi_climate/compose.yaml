@@ -1,6 +1,8 @@
 services:
   climate:
-    build: .
+    build:
+      context: .
+      target: app
     container_name: homenodes-climate
     restart: unless-stopped
     extra_hosts:
@@ -14,6 +16,8 @@ services:
       ESP32_CA_CERT: /certs/esp32-relay-cert.pem
       CAMERA_CA_CERT: /certs/homenodes-terrace-cam-cert.pem
       SENSOR_NAME: Raumklima
+      YOLO_MODEL: yolo26n.pt
+      YOLO_ENABLED: "false"
     volumes:
       - ./data:/data
       - ./certs/esp32-relay-cert.pem:/certs/esp32-relay-cert.pem:ro

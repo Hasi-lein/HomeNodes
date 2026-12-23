@@ -1,0 +1,7 @@
+services:
+  climate:
+    build:
+      target: yolo
+    environment:
+      HOME: /data/home
+      YOLO_ENABLED: "true"

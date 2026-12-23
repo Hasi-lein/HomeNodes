@@ -11,6 +11,14 @@ from flask import Blueprint, current_app, jsonify, request, send_from_directory,
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.utils import secure_filename
 
+from camera_yolo import (
+    YoloUnavailableError,
+    analyzed_image_filename,
+    is_enabled as yolo_is_enabled,
+    patterns_from_image_filename,
+    run_detection,
+)
+
 
 camera_api = Blueprint("camera_api", __name__)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -72,10 +80,74 @@ def list_camera_images():
                 path.stat().st_mtime, timezone.utc
             ).isoformat(timespec="seconds"),
             "sizeBytes": path.stat().st_size,
+            "recognizedPatterns": patterns_from_image_filename(path.name),
+            "recognitionAvailable": yolo_is_enabled(),
         }
         for path in image_paths
     ]
     return jsonify({"images": images})
+
+
+@camera_api.post("/api/v1/camera/images/<filename>/recognize")
+def recognize_camera_image(filename: str):
+    if not yolo_is_enabled():
+        return jsonify({"error": "YOLO inference is not enabled on this host"}), 503
+    if (
+        Path(filename).name != filename
+        or filename.startswith(".")
+        or Path(filename).suffix.lower() not in {".jpg", ".jpeg"}
+    ):
+        return jsonify({"error": "invalid image filename"}), 404
+
+    directory = Path(os.environ.get("CAMERA_IMAGE_DIR", "/data/camera"))
+    image_path = directory / filename
+    if not image_path.is_file():
+        return jsonify({"error": "image not found"}), 404
+
+    temporary_path: Path | None = None
+    destination: Path | None = None
+    try:
+        result = run_detection(image_path)
+        result_filename = analyzed_image_filename(filename, result.patterns)
+        destination = directory / result_filename
+        with tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".yolo-", suffix=".jpg", delete=False
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(result.annotated_jpeg)
+        temporary_path.replace(destination)
+        temporary_path = None
+        if destination != image_path:
+            try:
+                image_path.unlink()
+            except OSError:
+                destination.unlink(missing_ok=True)
+                raise
+    except YoloUnavailableError as error:
+        current_app.logger.exception("YOLO model is unavailable")
+        return jsonify({"error": str(error)}), 503
+    except (OSError, RuntimeError) as error:
+        current_app.logger.exception("Could not run YOLO on %s", filename)
+        return jsonify({"error": str(error)}), 500
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+    current_app.logger.info(
+        "YOLO replaced terrace image %s with %s (%s)",
+        filename,
+        result_filename,
+        ", ".join(result.patterns) if result.patterns else "no detections",
+    )
+    return jsonify(
+        {
+            "filename": result_filename,
+            "recognizedPatterns": result.patterns,
+            "url": url_for(
+                "camera_api.get_camera_image", filename=result_filename
+            ),
+        }
+    )
 
 
 @camera_api.delete("/api/v1/camera/images")

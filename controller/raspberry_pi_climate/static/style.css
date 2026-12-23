@@ -388,6 +388,17 @@ h1 {
   font-size: 1.05rem;
 }
 
+.camera-gallery-feedback {
+  min-height: 1.2em;
+  margin: 0 0 10px;
+  color: #52645a;
+  font-size: 0.82rem;
+}
+
+.camera-gallery-feedback.is-error {
+  color: #a33b2a;
+}
+
 .camera-image-card {
   position: relative;
   min-width: 0;
@@ -409,10 +420,22 @@ h1 {
   object-fit: cover;
 }
 
-.camera-image-delete {
+.camera-image-patterns {
+  color: #356746;
+  font-weight: 650;
+}
+
+.camera-image-actions {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.camera-image-delete,
+.camera-image-recognize {
   display: grid;
   width: 36px;
   height: 36px;
@@ -431,12 +454,18 @@ h1 {
   background: #a33b2a;
 }
 
-.camera-image-delete:disabled {
+.camera-image-recognize:hover {
+  background: #284f35;
+}
+
+.camera-image-delete:disabled,
+.camera-image-recognize:disabled {
   cursor: wait;
   opacity: 0.6;
 }
 
-.camera-image-delete svg {
+.camera-image-delete svg,
+.camera-image-recognize svg {
   width: 100%;
   height: 100%;
   fill: none;
@@ -447,12 +476,15 @@ h1 {
 }
 
 @media (hover: hover) {
-  .camera-image-delete {
+  .camera-image-delete,
+  .camera-image-recognize {
     opacity: 0;
   }
 
   .camera-image-card:hover .camera-image-delete,
-  .camera-image-card:focus-within .camera-image-delete {
+  .camera-image-card:hover .camera-image-recognize,
+  .camera-image-card:focus-within .camera-image-delete,
+  .camera-image-card:focus-within .camera-image-recognize {
     opacity: 1;
   }
 }
@@ -466,7 +498,8 @@ h1 {
 .action-button:focus-visible,
 .secondary-button:focus-visible,
 .camera-image:focus-visible,
-.camera-image-delete:focus-visible {
+.camera-image-delete:focus-visible,
+.camera-image-recognize:focus-visible {
   outline: 3px solid #8bb79a;
   outline-offset: 3px;
 }

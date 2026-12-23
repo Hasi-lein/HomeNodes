@@ -525,7 +525,10 @@ function addCameraReadings(container, client) {
   container.append(readings);
 }
 
-async function loadCameraGallery(gallery) {
+async function loadCameraGallery(gallery, feedback = null) {
+  feedback = feedback || gallery.parentElement.querySelector(
+    ".camera-gallery-feedback",
+  );
   gallery.textContent = "Bilder werden geladen …";
   try {
     const response = await fetch("/api/v1/camera/images?limit=24", { cache: "no-store" });
@@ -537,6 +540,9 @@ async function loadCameraGallery(gallery) {
     if (data.images.length === 0) {
       gallery.textContent = "Noch keine Bilder gespeichert.";
       return;
+    }
+    if (feedback && !feedback.textContent && !data.images[0].recognitionAvailable) {
+      feedback.textContent = "YOLO wird nach Aktivierung auf geeigneter Hardware verfügbar.";
     }
     for (const image of data.images) {
       const card = document.createElement("article");
@@ -553,6 +559,14 @@ async function loadCameraGallery(gallery) {
       const caption = document.createElement("span");
       caption.textContent = formatTime(image.modifiedAt);
       link.append(thumbnail, caption);
+      if (image.recognizedPatterns.length > 0) {
+        const patterns = document.createElement("span");
+        patterns.className = "camera-image-patterns";
+        patterns.textContent = image.recognizedPatterns.join(", ");
+        link.append(patterns);
+      }
+      const actions = document.createElement("div");
+      actions.className = "camera-image-actions";
       const deleteButton = document.createElement("button");
       deleteButton.type = "button";
       deleteButton.className = "camera-image-delete";
@@ -575,11 +589,70 @@ async function loadCameraGallery(gallery) {
       deleteButton.addEventListener("click", () => {
         deleteCameraImage(gallery, image.filename, deleteButton);
       });
-      card.append(link, deleteButton);
+      const recognizeButton = document.createElement("button");
+      recognizeButton.type = "button";
+      recognizeButton.className = "camera-image-recognize";
+      recognizeButton.setAttribute("aria-label", "Mustererkennung mit YOLO starten");
+      recognizeButton.title = image.recognitionAvailable
+        ? "Mustererkennung mit YOLO starten"
+        : "YOLO ist auf diesem Host noch nicht aktiviert";
+      recognizeButton.disabled = image.recognitionAvailable !== true;
+      const recognizeIcon = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "svg",
+      );
+      recognizeIcon.setAttribute("viewBox", "0 0 24 24");
+      recognizeIcon.setAttribute("aria-hidden", "true");
+      recognizeIcon.setAttribute("focusable", "false");
+      const recognizePath = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "path",
+      );
+      recognizePath.setAttribute(
+        "d",
+        "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+      );
+      recognizeIcon.append(recognizePath);
+      recognizeButton.append(recognizeIcon);
+      recognizeButton.addEventListener("click", () => {
+        recognizeCameraImage(
+          gallery,
+          image.filename,
+          recognizeButton,
+          feedback,
+        );
+      });
+      actions.append(recognizeButton, deleteButton);
+      card.append(link, actions);
       gallery.append(card);
     }
   } catch (error) {
     gallery.textContent = `Bilder konnten nicht geladen werden: ${error.message}`;
+  }
+}
+
+async function recognizeCameraImage(gallery, filename, button, feedback) {
+  button.disabled = true;
+  feedback.textContent = "YOLO analysiert das Bild …";
+  feedback.classList.remove("is-error");
+  try {
+    const response = await fetch(
+      `/api/v1/camera/images/${encodeURIComponent(filename)}/recognize`,
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || `HTTP ${response.status}`);
+    }
+    await loadCameraGallery(gallery, feedback);
+    feedback.textContent = result.recognizedPatterns.length > 0
+      ? `Erkannt: ${result.recognizedPatterns.join(", ")}. Das Bild wurde ersetzt.`
+      : "Keine Objekte erkannt. Das Bild wurde mit dem YOLO-Ergebnis ersetzt.";
+  } catch (error) {
+    feedback.textContent = `Mustererkennung fehlgeschlagen: ${error.message}`;
+    feedback.classList.add("is-error");
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -763,6 +836,9 @@ function createClientCard(client) {
     heading.textContent = "Gespeicherte Bilder";
     const gallery = document.createElement("div");
     gallery.className = "camera-gallery";
+    const feedback = document.createElement("p");
+    feedback.className = "camera-gallery-feedback";
+    feedback.setAttribute("aria-live", "polite");
     const deleteAllButton = document.createElement("button");
     deleteAllButton.type = "button";
     deleteAllButton.className = "secondary-button";
@@ -771,7 +847,7 @@ function createClientCard(client) {
       deleteAllCameraImages(gallery, deleteAllButton);
     });
     galleryHeading.append(heading, deleteAllButton);
-    gallerySection.append(galleryHeading, gallery);
+    gallerySection.append(galleryHeading, feedback, gallery);
     content.append(gallerySection);
   }
 
@@ -787,7 +863,10 @@ function createClientCard(client) {
       loadGraph(chartWidget);
     }
     if (client.id === "homenodes-terrace-cam-01") {
-      loadCameraGallery(card.querySelector(".camera-gallery"));
+      loadCameraGallery(
+        card.querySelector(".camera-gallery"),
+        card.querySelector(".camera-gallery-feedback"),
+      );
     }
   });
   card.append(content);
