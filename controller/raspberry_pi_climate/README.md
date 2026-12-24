@@ -62,15 +62,18 @@ in Git and must be configured or created separately.
 
 ## Configure the ESP32 API and HTTPS certificates
 
-The Pi polls `https://esp32-relay-01.local/api/v1/status` using the ESP32's
-HTTP Basic Authentication credentials. It verifies the ESP32 certificate;
-certificate validation is not disabled.
+The controller automatically discovers HomeNodes ESP32 clients that advertise
+`_https._tcp.local` with a `CLIENT_ID.local` hostname. Both containers use the
+Pi's host network so the app can receive mDNS multicast; Flask listens only on
+`127.0.0.1:8000`, and Caddy serves the dashboard on ports 80 and 443. No
+per-device IP address or DHCP reservation is needed.
 
-The ESP32 advertises its `.local` hostname with multicast DNS. Docker
-containers do not reliably resolve mDNS names, so Compose maps
-`esp32-relay-01.local` to `ESP32_HOST_IP` in `.env`. Reserve the ESP32's
-current DHCP address in the router and set that address in `.env`; update it
-there if the ESP32's address changes.
+The known climate and terrace-camera clients keep their credentials and
+trusted public certificates in `.env` and `certs/`. A newly discovered device
+appears in the dashboard as **Entdeckt · nicht eingerichtet** until its API
+credentials and certificate are configured. It is not contacted or controlled
+before that setup. The TLS certificate is verified for the discovered
+`CLIENT_ID.local` hostname; certificate checks are never disabled.
 
 Copy the ESP32's **public server certificate** from the Mac to the Pi. The
 `certs/` directory is ignored by Git, so create it on the Pi before copying.
@@ -100,8 +103,32 @@ nano .env
 
 Set `ESP32_API_PASSWORD` to the password configured as `ESP_API_PASSWORD` in
 the ESP32 firmware's local `secrets.h`. Do not paste the password into chat or
-commit `.env`. Set `ESP32_HOST_IP` to the relay's current address; its current
-lease can be checked on the Pi with `getent ahostsv4 esp32-relay-01.local`.
+commit `.env`. The camera API credentials and upload credentials are configured
+there as well.
+
+For each additional discovered client, add an entry to the ignored
+`config/clients.json` and copy only that ESP32's **public server certificate**
+to `certs/clients/<CLIENT_ID>.pem`. For example:
+
+```sh
+mkdir -p config certs/clients
+cp config/clients.json.example config/clients.json
+chmod 600 config/clients.json
+nano config/clients.json
+```
+
+Replace the example ID, display name, API username, and API password with the
+values configured on the ESP32. Transfer its public certificate into the
+matching file under `certs/clients/`; never copy a private key. Restart the
+controller after changing the local JSON or certificates:
+
+```sh
+docker compose restart climate
+```
+
+The discovered-client dashboard provides controls for supported relay, light,
+schedule, and timed-light methods. API requests are restricted to the known
+HomeNodes method paths and validated payloads.
 
 Create a local certificate authority and an HTTPS server certificate for the
 Pi's dashboard hostname:
@@ -178,14 +205,14 @@ certificate (`certs/ca.crt`) in `IMAGE_UPLOAD_CA_CERTIFICATE_PEM`. The upload
 route requires HTTP Basic Authentication, accepts a JPEG multipart field named
 `image` (up to 10 MiB), and atomically stores each image in `data/camera/`.
 
-To display and control the terrace camera in the dashboard, also set
-`CAMERA_HOST_IP` to its reserved LAN address, `CAMERA_STATUS_URL` to
+To display and control the terrace camera in the dashboard, set
+`CAMERA_STATUS_URL` to
 `https://homenodes-terrace-cam-01.local/api/v1/status`, and
 `CAMERA_API_USER`/`CAMERA_API_PASSWORD` to the camera's `ESP_API_USER` and
 `ESP_API_PASSWORD`. Copy only `ESP_SERVER_CERTIFICATE_PEM` from the camera's
 local `secrets.h` into the ignored
-`certs/homenodes-terrace-cam-cert.pem`. The app uses that certificate and the
-reserved IP mapping to call the camera API over verified HTTPS.
+`certs/homenodes-terrace-cam-cert.pem`. The app uses that certificate to call
+the camera API over verified HTTPS.
 
 The terrace-camera gallery includes a YOLO button. In the default Compose
 configuration it is disabled. On a suitable 64-bit host, enable inference with

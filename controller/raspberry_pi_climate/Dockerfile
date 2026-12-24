@@ -8,7 +8,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py app_cam.py camera_client.py camera_yolo.py sensor.py ./
+COPY app.py app_cam.py camera_client.py camera_yolo.py client_discovery.py \
+     device_client.py sensor.py ./
 COPY templates ./templates
 COPY static ./static
 

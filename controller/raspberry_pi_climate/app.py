@@ -11,10 +11,16 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, render_template, request
 from waitress import serve
 
+from client_discovery import (
+    CLIENT_ID_PATTERN,
+    MdnsClientDiscovery,
+    client_id_from_hostname,
+)
 from sensor import (
     MAX_TARGET_TEMPERATURE_C,
     MIN_TARGET_TEMPERATURE_C,
@@ -27,6 +33,7 @@ from app_cam import (
     camera_api,
 )
 from camera_client import DeviceApiError, Esp32CameraApi
+from device_client import Esp32DiscoveredApi
 
 
 LOG = logging.getLogger("homenodes.climate")
@@ -262,6 +269,8 @@ def create_app(
     app.extensions["climate_store"] = store
     app.extensions["camera_store"] = camera_store
     app.extensions["client_apis"] = {}
+    app.extensions["client_metadata"] = {}
+    app.extensions["mdns_discovery"] = None
 
     @app.get("/")
     def dashboard():
@@ -292,8 +301,28 @@ def create_app(
     @app.get("/api/v1/clients")
     def clients():
         configured_apis = app.extensions["client_apis"]
+        discovery = app.extensions["mdns_discovery"]
+        discovered = discovery.snapshot() if discovery is not None else None
+        metadata = app.extensions["client_metadata"]
+        definitions = list(CLIENT_DEFINITIONS)
+        known_ids = {definition["id"] for definition in definitions}
+        if discovered is not None:
+            for client_id in sorted(set(discovered) - known_ids):
+                client_config = metadata.get(client_id, {})
+                definitions.append(
+                    {
+                        "id": client_id,
+                        "name": client_config.get("name", client_id),
+                        "description": "Automatisch per mDNS erkannt",
+                        "fallbackMethods": [
+                            {"method": "GET", "path": "/api/v1/status"}
+                        ],
+                    }
+                )
+
         results = []
-        for definition in CLIENT_DEFINITIONS:
+        for definition in definitions:
+            client_id = definition["id"]
             device_api = configured_apis.get(definition["id"])
             result = {
                 **definition,
@@ -301,8 +330,22 @@ def create_app(
                 "data": None,
                 "lastError": None,
             }
+            if discovered is not None and client_id not in discovered:
+                result["status"] = "waiting"
+                result["lastError"] = "Client wird aktuell nicht per mDNS gefunden"
+                result["methods"] = definition["fallbackMethods"]
+                results.append(result)
+                continue
+            if discovered is not None:
+                result["discovery"] = discovered[client_id]
             if device_api is None:
-                result["lastError"] = "Client API ist nicht konfiguriert"
+                result["status"] = "discovered" if discovered is not None else "error"
+                result["lastError"] = (
+                    "Client gefunden, aber API-Zugangsdaten oder "
+                    "Serverzertifikat sind nicht eingerichtet"
+                    if discovered is not None
+                    else "Client API ist nicht konfiguriert"
+                )
             else:
                 try:
                     data = device_api.read_status()
@@ -339,7 +382,11 @@ def create_app(
             (item for item in CLIENT_DEFINITIONS if item["id"] == client_id),
             None,
         )
-        if definition is None:
+        discovery = app.extensions["mdns_discovery"]
+        discovered = discovery.snapshot() if discovery is not None else None
+        if definition is None and (
+            discovered is None or client_id not in discovered
+        ):
             return jsonify({"error": "Unknown client"}), 404
         if not request.is_json:
             return jsonify({"error": "Content-Type must be application/json"}), 415
@@ -358,7 +405,12 @@ def create_app(
         body = payload.get("body")
         if not isinstance(method, str) or not isinstance(path, str):
             return jsonify({"error": "method and path must be strings"}), 400
-        if method != "POST" or not _valid_client_method(client_id, path, body):
+        valid_method = (
+            _valid_client_method(client_id, path, body)
+            if definition is not None
+            else _valid_discovered_client_method(path, body)
+        )
+        if method != "POST" or not valid_method:
             return jsonify({"error": "Unsupported method, path, or request body"}), 400
 
         device_api = app.extensions["client_apis"].get(client_id)
@@ -496,6 +548,82 @@ def _valid_client_method(
     return False
 
 
+def _valid_discovered_client_method(path: str, body: object) -> bool:
+    if path == "/api/v1/relay":
+        return (
+            isinstance(body, dict)
+            and set(body) == {"state"}
+            and isinstance(body["state"], str)
+            and body["state"] in {"on", "off"}
+        )
+
+    if path == "/api/v1/light":
+        if not isinstance(body, dict):
+            return False
+        if set(body) == {"mode"}:
+            return isinstance(body["mode"], str) and body["mode"] in {
+                "off", "auto"
+            }
+        duration = body.get("durationMinutes")
+        return (
+            set(body) == {"mode", "durationMinutes"}
+            and isinstance(body["mode"], str)
+            and body["mode"] == "timed"
+            and isinstance(duration, int)
+            and not isinstance(duration, bool)
+            and 1 <= duration <= 1440
+        )
+
+    if path == "/api/v1/settings":
+        if not isinstance(body, dict):
+            return False
+        if set(body) == {"autoStartHour", "autoEndHour"}:
+            start = body["autoStartHour"]
+            end = body["autoEndHour"]
+            return (
+                isinstance(start, int)
+                and not isinstance(start, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and 0 <= start <= 23
+                and 0 <= end <= 23
+                and start != end
+            )
+        if set(body) == {"automaticOnDurationMinutes"}:
+            duration = body["automaticOnDurationMinutes"]
+            return (
+                isinstance(duration, int)
+                and not isinstance(duration, bool)
+                and 1 <= duration <= 1440
+            )
+        if set(body) == {"targetTemperatureC"}:
+            target = body["targetTemperatureC"]
+            return (
+                isinstance(target, (int, float))
+                and not isinstance(target, bool)
+                and math.isfinite(target)
+                and MIN_TARGET_TEMPERATURE_C
+                <= target
+                <= MAX_TARGET_TEMPERATURE_C
+            )
+        return (
+            len(body) == 1
+            and next(iter(body)) in {"heaterEnabled", "apiLoggingEnabled"}
+            and isinstance(next(iter(body.values())), bool)
+        )
+
+    if path == "/api/v1/camera":
+        return (
+            isinstance(body, dict)
+            and set(body) == {"mode"}
+            and isinstance(body["mode"], str)
+            and body["mode"] in {"off", "auto"}
+        )
+    if path == "/api/v1/camera/capture":
+        return body is None
+    return False
+
+
 def run_sensor_loop(
     sensor: Sensor,
     store: JsonLinesStore,
@@ -589,6 +717,141 @@ def run_camera_sensor_loop(
             return
 
 
+def _configure_legacy_client(
+    app: Flask,
+    status_url_name: str,
+    username_name: str,
+    password_name: str,
+    certificate_name: str,
+    default_client_id: str,
+    default_certificate_path: str,
+    client_type: str,
+) -> object | None:
+    status_url = os.environ.get(
+        status_url_name,
+        f"https://{default_client_id}.local/api/v1/status",
+    )
+    username = os.environ.get(username_name, "")
+    password = os.environ.get(password_name, "")
+    if not username and not password:
+        LOG.info(
+            "No credentials configured for %s; it will be listed when discovered",
+            default_client_id,
+        )
+        return None
+    if not username or not password:
+        raise SystemExit(
+            f"Both {username_name} and {password_name} are required "
+            f"to connect to {default_client_id}"
+        )
+
+    parsed_url = urlsplit(status_url)
+    client_id = client_id_from_hostname(parsed_url.hostname or "")
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.path.rstrip("/") != "/api/v1/status"
+        or parsed_url.query
+        or parsed_url.fragment
+        or client_id is None
+    ):
+        raise SystemExit(
+            f"{status_url_name} must be an HTTPS mDNS hostname ending "
+            "in /api/v1/status"
+        )
+
+    certificate_path = os.environ.get(
+        certificate_name, default_certificate_path
+    )
+    if client_type == "climate":
+        device_api = Esp32ClimateApi(
+            status_url=status_url,
+            username=username,
+            password=password,
+            ca_certificate_path=certificate_path,
+        )
+        app.extensions["climate_sensor"] = device_api
+    elif client_type == "camera":
+        device_api = Esp32CameraApi(
+            status_url=status_url,
+            username=username,
+            password=password,
+            ca_certificate_path=certificate_path,
+        )
+    else:
+        raise ValueError(f"Unknown legacy ESP32 client type: {client_type}")
+
+    app.extensions["client_apis"][client_id] = device_api
+    if client_id not in {item["id"] for item in CLIENT_DEFINITIONS}:
+        app.extensions["client_metadata"][client_id] = {"name": client_id}
+    return device_api
+
+
+def _load_extra_client_apis(app: Flask) -> None:
+    config_path = Path(
+        os.environ.get("CLIENTS_CONFIG_PATH", "/config/clients.json")
+    )
+    if not config_path.exists():
+        LOG.info("No additional per-client credentials file at %s", config_path)
+        return
+    try:
+        configurations = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(
+            f"Could not read per-client configuration {config_path}: {error}"
+        ) from error
+    if not isinstance(configurations, dict):
+        raise SystemExit(f"{config_path} must contain a JSON object")
+
+    certificate_directory = Path(
+        os.environ.get("CLIENT_CERT_DIR", "/certs/clients")
+    )
+    reserved_ids = {item["id"] for item in CLIENT_DEFINITIONS}
+    for client_id, configuration in configurations.items():
+        if (
+            not isinstance(client_id, str)
+            or not CLIENT_ID_PATTERN.fullmatch(client_id)
+            or client_id in reserved_ids
+            or not isinstance(configuration, dict)
+        ):
+            raise SystemExit(
+                f"{config_path} contains an invalid or reserved client ID"
+            )
+        username = configuration.get("apiUser")
+        password = configuration.get("apiPassword")
+        name = configuration.get("name", client_id)
+        if (
+            not isinstance(username, str)
+            or not username
+            or not isinstance(password, str)
+            or not password
+            or not isinstance(name, str)
+            or not name
+        ):
+            raise SystemExit(
+                f"Client {client_id} needs non-empty name, apiUser and apiPassword"
+            )
+
+        app.extensions["client_metadata"][client_id] = {"name": name}
+        certificate_path = certificate_directory / f"{client_id}.pem"
+        if not certificate_path.is_file():
+            raise SystemExit(
+                f"Missing trusted public certificate for {client_id}: "
+                f"{certificate_path}"
+            )
+        try:
+            device_api = Esp32DiscoveredApi(
+                client_id,
+                username,
+                password,
+                str(certificate_path),
+            )
+        except (OSError, ValueError) as error:
+            raise SystemExit(
+                f"Could not configure discovered client {client_id}: {error}"
+            ) from error
+        app.extensions["client_apis"][client_id] = device_api
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -607,67 +870,50 @@ def main() -> None:
     app = create_app(jsonl_path)
     state = app.extensions["climate_state"]
     store = app.extensions["climate_store"]
-    esp32_status_url = os.environ.get("ESP32_STATUS_URL")
-    esp32_api_user = os.environ.get("ESP32_API_USER")
-    esp32_api_password = os.environ.get("ESP32_API_PASSWORD")
-    if not esp32_status_url or not esp32_api_user or not esp32_api_password:
-        missing_settings = [
-            name
-            for name, value in (
-                ("ESP32_STATUS_URL", esp32_status_url),
-                ("ESP32_API_USER", esp32_api_user),
-                ("ESP32_API_PASSWORD", esp32_api_password),
-            )
-            if not value
-        ]
-        raise SystemExit(
-            "Missing required ESP32 API settings: " + ", ".join(missing_settings)
-        )
-    sensor = Esp32ClimateApi(
-        status_url=esp32_status_url,
-        username=esp32_api_user,
-        password=esp32_api_password,
-        ca_certificate_path=os.environ.get(
-            "ESP32_CA_CERT", "/certs/esp32-relay-cert.pem"
-        ),
+    sensor = _configure_legacy_client(
+        app,
+        "ESP32_STATUS_URL",
+        "ESP32_API_USER",
+        "ESP32_API_PASSWORD",
+        "ESP32_CA_CERT",
+        "esp32-relay-01",
+        "/certs/esp32-relay-cert.pem",
+        "climate",
     )
-    app.extensions["climate_sensor"] = sensor
-    app.extensions["client_apis"]["esp32-relay-01"] = sensor
+    _configure_legacy_client(
+        app,
+        "CAMERA_STATUS_URL",
+        "CAMERA_API_USER",
+        "CAMERA_API_PASSWORD",
+        "CAMERA_CA_CERT",
+        "homenodes-terrace-cam-01",
+        "/certs/homenodes-terrace-cam-cert.pem",
+        "camera",
+    )
+    _load_extra_client_apis(app)
 
-    camera_settings = (
-        os.environ.get("CAMERA_STATUS_URL"),
-        os.environ.get("CAMERA_API_USER"),
-        os.environ.get("CAMERA_API_PASSWORD"),
-    )
-    if all(camera_settings):
-        app.extensions["client_apis"]["homenodes-terrace-cam-01"] = (
-            Esp32CameraApi(
-                status_url=camera_settings[0],
-                username=camera_settings[1],
-                password=camera_settings[2],
-                ca_certificate_path=os.environ.get(
-                    "CAMERA_CA_CERT", "/certs/homenodes-terrace-cam-cert.pem"
-                ),
+    discovery = MdnsClientDiscovery()
+    try:
+        discovery.start()
+    except OSError:
+        LOG.exception("Could not start mDNS discovery")
+    app.extensions["mdns_discovery"] = discovery
+
+    stop_event = threading.Event()
+    samplers = []
+    if isinstance(sensor, Esp32ClimateApi):
+        samplers.append(
+            threading.Thread(
+                target=run_sensor_loop,
+                args=(sensor, store, state, interval_seconds, stop_event),
+                name="climate-sampler",
+                daemon=True,
             )
         )
-    else:
-        LOG.error(
-            "Terrace-camera client API is not configured; set "
-            "CAMERA_STATUS_URL, CAMERA_API_USER, and CAMERA_API_PASSWORD"
-        )
-    stop_event = threading.Event()
-    samplers = [
-        threading.Thread(
-            target=run_sensor_loop,
-            args=(sensor, store, state, interval_seconds, stop_event),
-            name="climate-sampler",
-            daemon=True,
-        )
-    ]
     camera_api_client = app.extensions["client_apis"].get(
         "homenodes-terrace-cam-01"
     )
-    if camera_api_client is not None:
+    if isinstance(camera_api_client, Esp32CameraApi):
         samplers.append(
             threading.Thread(
                 target=run_camera_sensor_loop,
@@ -683,13 +929,18 @@ def main() -> None:
         )
     for sampler in samplers:
         sampler.start()
-    LOG.info("Starting climate dashboard on internal port 8000")
+    bind_host = os.environ.get("APP_BIND_HOST", "0.0.0.0")
+    LOG.info(
+        "Starting climate dashboard on %s:8000",
+        bind_host,
+    )
     try:
-        serve(app, host="0.0.0.0", port=8000, threads=4)
+        serve(app, host=bind_host, port=8000, threads=4)
     finally:
         stop_event.set()
         for sampler in samplers:
             sampler.join(timeout=interval_seconds + 1)
+        discovery.close()
 
 
 if __name__ == "__main__":

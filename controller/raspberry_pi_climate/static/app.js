@@ -171,6 +171,7 @@ function clientStatusLabel(status) {
     active: "Aktiv",
     error: "Fehler",
     waiting: "Wartet",
+    discovered: "Entdeckt · nicht eingerichtet",
   }[status] || status || "Unbekannt";
 }
 
@@ -272,7 +273,12 @@ function addSettingForm(container, client, key, initialValue, message) {
   container.append(form);
 }
 
-function addLightControls(container, client, message) {
+function addLightControls(
+  container,
+  client,
+  message,
+  { timedMode = "on", maxDuration = 60 } = {},
+) {
   const form = document.createElement("form");
   form.className = "client-setting-form";
   const label = document.createElement("label");
@@ -281,7 +287,7 @@ function addLightControls(container, client, message) {
   for (const [value, text] of [
     ["auto", "Automatik"],
     ["off", "Aus"],
-    ["on", "Zeitbegrenzt ein"],
+    [timedMode, "Zeitbegrenzt ein"],
   ]) {
     const option = document.createElement("option");
     option.value = value;
@@ -291,7 +297,7 @@ function addLightControls(container, client, message) {
   const currentMode = client.data && client.data.light
     ? client.data.light.mode
     : "off";
-  mode.value = ["auto", "off", "on"].includes(currentMode)
+  mode.value = ["auto", "off", timedMode].includes(currentMode)
     ? currentMode
     : "off";
   label.append(mode);
@@ -300,7 +306,7 @@ function addLightControls(container, client, message) {
   const duration = document.createElement("input");
   duration.type = "number";
   duration.min = "1";
-  duration.max = "60";
+  duration.max = String(maxDuration);
   duration.value = "15";
   duration.required = true;
   durationLabel.append(duration);
@@ -310,25 +316,116 @@ function addLightControls(container, client, message) {
   button.textContent = "Lichtmodus setzen";
   form.append(label, durationLabel, button);
   const updateDurationVisibility = () => {
-    durationLabel.hidden = mode.value !== "on";
+    durationLabel.hidden = mode.value !== timedMode;
   };
   mode.addEventListener("change", updateDurationVisibility);
   updateDurationVisibility();
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const body = mode.value === "on"
-      ? { mode: "on", durationMinutes: Number(duration.value) }
+    const body = mode.value === timedMode
+      ? { mode: timedMode, durationMinutes: Number(duration.value) }
       : { mode: mode.value };
-    if (body.mode === "on" &&
+    if (body.mode === timedMode &&
         (!Number.isInteger(body.durationMinutes) ||
-          body.durationMinutes < 1 || body.durationMinutes > 60)) {
-      message.textContent = "Dauer muss zwischen 1 und 60 Minuten liegen.";
+          body.durationMinutes < 1 || body.durationMinutes > maxDuration)) {
+      message.textContent = `Dauer muss zwischen 1 und ${maxDuration} Minuten liegen.`;
       message.classList.add("is-error");
       return;
     }
     invokeClientMethod(client, "POST", "/api/v1/light", body, message, button);
   });
   container.append(form);
+}
+
+function addAutomaticLightSettingsForms(container, client, light, message) {
+  const window = light.automaticWindow;
+  if (!window) {
+    return;
+  }
+
+  const windowForm = document.createElement("form");
+  windowForm.className = "client-setting-form";
+  const windowInputs = {};
+  for (const [key, labelText, value] of [
+    ["autoStartHour", "Auto ab Stunde", window.startHour],
+    ["autoEndHour", "Auto bis Stunde", window.endHour],
+  ]) {
+    const label = document.createElement("label");
+    label.textContent = labelText;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "0";
+    input.max = "23";
+    input.step = "1";
+    input.required = true;
+    input.value = Number.isInteger(value) ? String(value) : "";
+    label.append(input);
+    windowForm.append(label);
+    windowInputs[key] = input;
+  }
+  const saveWindow = document.createElement("button");
+  saveWindow.type = "submit";
+  saveWindow.className = "action-button";
+  saveWindow.textContent = "Zeitfenster speichern";
+  windowForm.append(saveWindow);
+  windowForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const start = Number(windowInputs.autoStartHour.value);
+    const end = Number(windowInputs.autoEndHour.value);
+    if (!Number.isInteger(start) || !Number.isInteger(end) ||
+        start < 0 || start > 23 || end < 0 || end > 23 || start === end) {
+      message.textContent = "Stunden müssen verschieden und zwischen 0 und 23 liegen.";
+      message.classList.add("is-error");
+      return;
+    }
+    invokeClientMethod(
+      client,
+      "POST",
+      "/api/v1/settings",
+      { autoStartHour: start, autoEndHour: end },
+      message,
+      saveWindow,
+    );
+  });
+  container.append(windowForm);
+
+  const durationForm = document.createElement("form");
+  durationForm.className = "client-setting-form";
+  const label = document.createElement("label");
+  label.textContent = "Auto-Nachlaufzeit (Minuten)";
+  const duration = document.createElement("input");
+  duration.type = "number";
+  duration.min = "1";
+  duration.max = "1440";
+  duration.step = "1";
+  duration.required = true;
+  duration.value = Number.isInteger(light.automaticOnDurationMinutes)
+    ? String(light.automaticOnDurationMinutes)
+    : "1";
+  label.append(duration);
+  const saveDuration = document.createElement("button");
+  saveDuration.type = "submit";
+  saveDuration.className = "action-button";
+  saveDuration.textContent = "Nachlaufzeit speichern";
+  durationForm.append(label, saveDuration);
+  durationForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const minutes = Number(duration.value);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      message.textContent = "Nachlaufzeit muss zwischen 1 und 1440 Minuten liegen.";
+      message.classList.add("is-error");
+      return;
+    }
+    invokeClientMethod(
+      client,
+      "POST",
+      "/api/v1/settings",
+      { automaticOnDurationMinutes: minutes },
+      message,
+      saveDuration,
+    );
+  });
+  container.append(durationForm);
 }
 
 function addClientChart(container, clientId, title, keys) {
@@ -798,6 +895,33 @@ function createClientCard(client) {
       } else if (client.id === "homenodes-terrace-cam-01" &&
                  item.path === "/api/v1/light") {
         addLightControls(forms, client, message);
+      } else if (client.id !== "esp32-relay-01" &&
+                 client.id !== "homenodes-terrace-cam-01" &&
+                 item.path === "/api/v1/relay") {
+        addMethodButton(buttonGroup, client, "POST", item.path,
+          { state: "on" }, "Relais einschalten", message);
+        addMethodButton(buttonGroup, client, "POST", item.path,
+          { state: "off" }, "Relais ausschalten", message);
+      } else if (client.id !== "homenodes-terrace-cam-01" &&
+                 item.path === "/api/v1/light") {
+        const light = client.data && client.data.light
+          ? client.data.light
+          : {};
+        addLightControls(forms, client, message, {
+          timedMode: "timed",
+          maxDuration: 1440,
+        });
+        if (light.automaticWindow) {
+          addAutomaticLightSettingsForms(forms, client, light, message);
+        }
+      } else if (client.id !== "esp32-relay-01" &&
+                 item.path === "/api/v1/settings") {
+        const light = client.data && client.data.light
+          ? client.data.light
+          : {};
+        if (light.automaticWindow) {
+          addAutomaticLightSettingsForms(forms, client, light, message);
+        }
       } else if (client.id === "homenodes-terrace-cam-01" &&
                  item.path === "/api/v1/camera") {
         const current = client.data && client.data.camera

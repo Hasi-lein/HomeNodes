@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f6f3">
+    <title>HomeNodes · Clients</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main class="page">
+      <header class="section-heading">
+        <div>
+          <p class="eyebrow">HOMENODES · RASPI 4B</p>
+          <h1>Gefundene Clients</h1>
+          <p class="subtitle">
+            mDNS-HTTPS-Geräte im lokalen Netz. Zertifikate werden erst nach
+            manuellem Upload verwendet.
+          </p>
+        </div>
+        <button id="refresh-clients" class="secondary-button" type="button">
+          Aktualisieren
+        </button>
+      </header>
+      <p id="discovery-message" class="discovery-message" role="status" hidden></p>
+      <section id="client-list" class="client-list" aria-live="polite">
+        <p class="client-list-message">Suche mDNS-Clients …</p>
+      </section>
+    </main>
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </body>
+</html>

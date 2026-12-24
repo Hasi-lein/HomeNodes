@@ -4,5 +4,5 @@
 
 :443 {
     tls /certs/server.crt /certs/server.key
-    reverse_proxy climate:8000
+    reverse_proxy 127.0.0.1:8000
 }

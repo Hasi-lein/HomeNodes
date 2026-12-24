@@ -1,0 +1,25 @@
+services:
+  raspi-4b:
+    build: .
+    container_name: homenodes-raspi-4b
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      APP_BIND_HOST: "127.0.0.1"
+      CERTIFICATE_DIR: /certs/clients
+    volumes:
+      - ./certs/clients:/certs/clients
+
+  https:
+    image: caddy:2-alpine
+    container_name: homenodes-raspi-4b-https
+    restart: unless-stopped
+    depends_on:
+      - raspi-4b
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs/server.crt:/certs/server.crt:ro
+      - ./certs/server.key:/certs/server.key:ro

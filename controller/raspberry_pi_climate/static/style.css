@@ -227,6 +227,11 @@ h1 {
   color: #356746;
 }
 
+.client-status.status-discovered {
+  background: #fff3d8;
+  color: #805d13;
+}
+
 .client-status.status-error {
   background: #f9e8e4;
   color: #a33b2a;

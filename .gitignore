@@ -12,6 +12,8 @@ build/
 cmake-build-*/
 controller/raspberry_pi_climate/data/
 controller/raspberry_pi_climate/certs/
+controller/raspberry_pi_climate/config/clients.json
+controller/raspi_4b/certs/
 __pycache__/
 
 # Editor and operating-system files

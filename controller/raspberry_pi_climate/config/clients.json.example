@@ -1,0 +1,7 @@
+{
+  "homenodes-ir-relay-env-01": {
+    "name": "PIR Licht und Umgebung",
+    "apiUser": "HomeNodes",
+    "apiPassword": "replace-with-this-client-api-password"
+  }
+}

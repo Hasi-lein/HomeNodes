@@ -72,6 +72,14 @@ class FakeCameraApi:
         }
 
 
+class FakeDiscovery:
+    def __init__(self, clients):
+        self.clients = clients
+
+    def snapshot(self):
+        return self.clients
+
+
 class ClimateApiTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
@@ -241,6 +249,79 @@ class ClimateApiTests(unittest.TestCase):
             clients[0]["methods"][1]["path"], "/api/v1/relay"
         )
         self.assertEqual(clients[1]["status"], "error")
+
+    def test_clients_endpoint_lists_discovered_unconfigured_devices(self):
+        client_id = "homenodes-ir-relay-env-01"
+        self.app.extensions["mdns_discovery"] = FakeDiscovery(
+            {
+                client_id: {
+                    "id": client_id,
+                    "hostname": f"{client_id}.local",
+                    "port": 443,
+                }
+            }
+        )
+        self.app.extensions["client_metadata"][client_id] = {
+            "name": "PIR Licht"
+        }
+
+        response = self.client.get("/api/v1/clients")
+
+        self.assertEqual(response.status_code, 200)
+        clients = response.get_json()["clients"]
+        discovered = next(item for item in clients if item["id"] == client_id)
+        self.assertEqual(discovered["name"], "PIR Licht")
+        self.assertEqual(discovered["status"], "discovered")
+        self.assertIsNone(discovered["data"])
+        self.assertIn("Serverzertifikat", discovered["lastError"])
+
+    def test_unconfigured_discovered_client_cannot_receive_commands(self):
+        client_id = "homenodes-ir-relay-env-01"
+        self.app.extensions["mdns_discovery"] = FakeDiscovery(
+            {client_id: {"id": client_id, "hostname": f"{client_id}.local"}}
+        )
+
+        response = self.client.post(
+            f"/api/v1/clients/{client_id}/method",
+            json={
+                "method": "POST",
+                "path": "/api/v1/light",
+                "body": {"mode": "off"},
+            },
+        )
+
+        self.assertEqual(response.status_code, 503)
+
+    def test_discovered_method_validation_rejects_unsafe_requests(self):
+        client_id = "homenodes-ir-relay-env-01"
+        self.app.extensions["mdns_discovery"] = FakeDiscovery(
+            {client_id: {"id": client_id, "hostname": f"{client_id}.local"}}
+        )
+        device_api = FakeClimateApi()
+        self.app.extensions["client_apis"][client_id] = device_api
+        valid = self.client.post(
+            f"/api/v1/clients/{client_id}/method",
+            json={
+                "method": "POST",
+                "path": "/api/v1/light",
+                "body": {"mode": "timed", "durationMinutes": 5},
+            },
+        )
+        invalid = self.client.post(
+            f"/api/v1/clients/{client_id}/method",
+            json={
+                "method": "POST",
+                "path": "https://example.invalid/",
+                "body": {"mode": "off"},
+            },
+        )
+
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(
+            device_api.requests,
+            [("/api/v1/light", "POST", {"mode": "timed", "durationMinutes": 5})],
+        )
 
     def test_client_method_forwards_validated_relay_command(self):
         climate_api = FakeClimateApi()

@@ -5,21 +5,24 @@ services:
       target: app
     container_name: homenodes-climate
     restart: unless-stopped
-    extra_hosts:
-      - "esp32-relay-01.local:${ESP32_HOST_IP:?Set ESP32_HOST_IP in .env}"
-      - "homenodes-terrace-cam-01.local:${CAMERA_HOST_IP:?Set CAMERA_HOST_IP in .env}"
+    network_mode: host
     env_file:
       - .env
     environment:
+      APP_BIND_HOST: "127.0.0.1"
       SAMPLE_INTERVAL_SECONDS: "60"
       JSONL_PATH: /data/readings.jsonl
       ESP32_CA_CERT: /certs/esp32-relay-cert.pem
       CAMERA_CA_CERT: /certs/homenodes-terrace-cam-cert.pem
+      CLIENTS_CONFIG_PATH: /config/clients.json
+      CLIENT_CERT_DIR: /certs/clients
       SENSOR_NAME: Raumklima
       YOLO_MODEL: yolo26n.pt
       YOLO_ENABLED: "false"
     volumes:
       - ./data:/data
+      - ./config:/config:ro
+      - ./certs/clients:/certs/clients:ro
       - ./certs/esp32-relay-cert.pem:/certs/esp32-relay-cert.pem:ro
       - ./certs/homenodes-terrace-cam-cert.pem:/certs/homenodes-terrace-cam-cert.pem:ro
 
@@ -29,9 +32,7 @@ services:
     restart: unless-stopped
     depends_on:
       - climate
-    ports:
-      - "80:80"
-      - "443:443"
+    network_mode: host
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./certs/server.crt:/certs/server.crt:ro

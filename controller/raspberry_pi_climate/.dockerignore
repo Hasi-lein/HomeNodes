@@ -2,6 +2,7 @@
 .env.*
 certs/
 data/
+config/clients.json
 tests/
 __pycache__/
 *.py[cod]
