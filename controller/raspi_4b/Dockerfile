@@ -8,7 +8,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py client_discovery.py ./
+COPY app.py client_discovery.py credential_store.py device_client.py \
+     status_service.py ./
 COPY templates ./templates
 COPY static ./static
 

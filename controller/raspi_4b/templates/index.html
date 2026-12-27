@@ -18,11 +18,19 @@
             manuellem Upload verwendet.
           </p>
         </div>
+      </header>
+      <p id="discovery-message" class="discovery-message" role="status" hidden></p>
+      <section class="security-card" aria-labelledby="security-heading">
+        <div id="security-panel">
+          <p class="client-list-message">Prüfe Controller-Status …</p>
+        </div>
+      </section>
+      <div class="client-list-heading">
+        <h2>Clients</h2>
         <button id="refresh-clients" class="secondary-button" type="button">
           Aktualisieren
         </button>
-      </header>
-      <p id="discovery-message" class="discovery-message" role="status" hidden></p>
+      </div>
       <section id="client-list" class="client-list" aria-live="polite">
         <p class="client-list-message">Suche mDNS-Clients …</p>
       </section>

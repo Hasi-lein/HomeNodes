@@ -14,6 +14,7 @@ controller/raspberry_pi_climate/data/
 controller/raspberry_pi_climate/certs/
 controller/raspberry_pi_climate/config/clients.json
 controller/raspi_4b/certs/
+controller/raspi_4b/data/
 __pycache__/
 
 # Editor and operating-system files

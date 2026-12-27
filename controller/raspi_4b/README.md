@@ -1,10 +1,14 @@
 # HomeNodes controller for Raspberry Pi 4B
 
-This is a clean starting point for the Raspberry Pi 4B controller. Its first
-version discovers HTTPS services advertised over mDNS, shows their hostnames
-and addresses, and lets an operator store a client's **public server
-certificate**. It does not scan IP ranges, call client APIs, or upload private
-keys.
+The first controller version discovers HomeNodes HTTPS services advertised
+over mDNS, displays their status response, and stores their public server
+certificates. The controller only calls `GET /api/v1/status`; it does not send
+commands or call other client API paths.
+
+API polling is locked after every container start. An operator must unlock the
+controller through the HTTPS dashboard before polling starts. API credentials
+and the latest raw status responses are encrypted in a local state file. The
+master passphrase and derived encryption key are not persisted by the app.
 
 ## How client hostnames are found
 
@@ -13,14 +17,13 @@ Each HomeNodes ESP32 sets its Wi-Fi hostname and starts mDNS using its
 `homenodes-ir-relay-env-01` announces the hostname
 `homenodes-ir-relay-env-01.local`. The firmware also advertises
 `_https._tcp.local` on port 443. This controller listens for those service
-announcements and displays their hostname, HTTPS port, and discovered IPv4
-addresses.
+announcements and displays their hostname, HTTPS port, and IPv4 addresses.
 
 This finds services on the same multicast-capable local network, not every
 device on the LAN. A device that does not advertise HTTPS through mDNS will not
-appear. At this stage, an mDNS entry is only a candidate: mDNS does not
-authenticate the device, and the controller makes no API call until a later
-implementation explicitly does so.
+appear. An mDNS announcement is not itself authentication: before making a
+status request, the controller verifies both the uploaded certificate and the
+TLS hostname `<CLIENT_ID>.local`.
 
 ## Configure and start
 
@@ -30,33 +33,94 @@ Create the Pi dashboard certificate and local CA:
 
 ```sh
 ./create-certificates.sh junge
-```
-
-Create a strong password for certificate uploads and configure it locally:
-
-```sh
-cp .env.example .env
-chmod 600 .env
-openssl rand -hex 32
-nano .env
-```
-
-Set `CERTIFICATE_UPLOAD_PASSWORD` in `.env` to the generated value. The upload
-form uses HTTP Basic Authentication with username `controller`; the password
-is only sent for the same-origin HTTPS upload request.
-
-Install the public dashboard CA (`certs/ca.crt`) in browsers that will open the
-dashboard, then start the services:
-
-```sh
 docker compose up --build -d
 docker compose logs --tail=100
 ```
 
-Open `https://junge.local`. Upload only the public server certificate exported
-from an ESP32; private keys are rejected. Certificates are stored locally in
-`certs/clients/<CLIENT_ID>.pem`, a Git-ignored directory. TLS hostname
-verification will be required when API calls are added; an upload alone does
-not establish that the certificate belongs to the displayed client.
+Install the public dashboard CA (`certs/ca.crt`) in browsers that will open the
+dashboard, then visit `https://junge.local`.
 
-`docker compose down` stops the services without deleting local certificates.
+## Initialize and unlock
+
+On first visit, initialize the controller in the dashboard:
+
+- Read the one-time setup token from the container log over SSH:
+  `docker compose logs --no-color raspi-4b`; it is printed only while the
+  encrypted state has not yet been initialized. If the app restarts before
+  initialization, use the most recent token.
+- Choose a unique master passphrase with at least 16 characters.
+- Enter the shared API username and password configured on the ESP32 clients.
+- Submit the one-time setup token with those values. This prevents another
+  device on the LAN from claiming an uninitialized controller.
+
+The controller derives an encryption key from the master passphrase using
+scrypt and encrypts the credentials and latest raw status responses with
+AES-256-GCM. The encrypted file is stored at `data/controller-state.enc` with
+restricted file permissions. The passphrase and key are kept in process memory
+only; they are not put in `.env`, container environment variables, or logs.
+
+After any container restart, update, or Pi reboot, open the dashboard and enter
+the same master passphrase to unlock the controller and restart polling. Until
+then, the UI can show discovered client names, but the controller does not make
+API calls. The **Controller sperren** button stops polling and clears the
+in-memory state.
+
+Use a strong, unique master passphrase. Losing it makes the encrypted API
+credentials and saved status responses unrecoverable. Recovery requires SSH:
+from this directory, stop the app, remove only the encrypted state file, and
+start the app again:
+
+```sh
+docker compose stop raspi-4b
+rm data/controller-state.enc
+docker compose start raspi-4b
+```
+
+Then use the new one-time setup token and initialize again with the API
+credentials. This also discards saved status responses.
+
+The saved state is encrypted, but an attacker with control of a running,
+unlocked Pi can access its memory. Python and the operating system do not
+guarantee that all copies of secrets are immediately erased from memory.
+
+## Configure clients and inspect status
+
+After unlocking, upload each discovered ESP32's **public server certificate**
+in its client card. Do not upload a private key. The file is stored locally at
+`certs/clients/<CLIENT_ID>.pem`, outside Git.
+
+The controller polls discovered clients every 60 seconds. Each request is
+restricted to HTTPS `GET /api/v1/status`, uses the same API credentials, and
+checks the certificate against the mDNS hostname. The complete JSON object
+returned by the client is shown in the dashboard and saved as the latest
+response in the encrypted state file. No history or interpretation of the
+client-specific response schema is implemented yet.
+
+The dashboard and API-changing forms require HTTPS and same-origin requests.
+API credentials can be replaced from the dashboard while unlocked; the values
+are never read back to the browser.
+
+## Updates and backups
+
+Updates replace the container and therefore clear the in-memory key. Unlock
+the controller again after deploying an update:
+
+```sh
+docker compose up --build -d
+```
+
+The following local files are not stored in Git:
+
+- `certs/ca.key` and `certs/server.key`: private keys; keep encrypted backups.
+- `certs/ca.crt` and `certs/server.crt`: dashboard CA and certificate.
+- `certs/clients/`: public ESP32 certificates.
+- `data/controller-state.enc`: encrypted API credentials and latest responses.
+
+Back up the encrypted state file and certificates securely. Preserve the same
+CA across reinstalls if you want browser trust to remain valid. Never commit
+private keys, the master passphrase, or API credentials.
+
+This encryption protects API credentials and saved status responses, not the
+dashboard TLS private keys. `certs/server.key` is needed by Caddy at startup.
+The CA signing key `certs/ca.key` is not needed for normal operation and
+should be kept in an encrypted offline backup rather than left on the Pi.

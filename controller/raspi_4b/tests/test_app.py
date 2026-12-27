@@ -1,4 +1,3 @@
-import base64
 import ssl
 import tempfile
 import unittest
@@ -6,14 +5,21 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import create_app
+from credential_store import InvalidPassphrase
 
 
 CLIENT_ID = "homenodes-ir-relay-env-01"
+MASTER_PASSPHRASE = "correct horse battery staple"
+API_PASSWORD = "esp32-shared-api-password"
 CERTIFICATE_PEM = (
     b"-----BEGIN CERTIFICATE-----\n"
     b"ZmFrZQ==\n"
     b"-----END CERTIFICATE-----\n"
 )
+STATUS_RESPONSE = {
+    "client": {"clientId": CLIENT_ID, "status": "active"},
+    "sensors": [{"id": "room-climate", "temperatureC": 21.5}],
+}
 
 
 class FakeDiscovery:
@@ -31,121 +37,320 @@ class FakeDiscovery:
 class ClientDashboardTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
-        self.certificate_directory = Path(self.temporary_directory.name)
-        self.app = create_app(
-            discovery=FakeDiscovery(),
-            certificate_directory=self.certificate_directory,
-            upload_password="test-upload-password",
-        )
+        self.root = Path(self.temporary_directory.name)
+        self.certificate_directory = self.root / "clients"
+        self.state_file = self.root / "data" / "controller-state.enc"
+        self.status_requests = []
+        self.app = self.make_app()
         self.client = self.app.test_client()
 
     def tearDown(self):
+        for app in [self.app]:
+            app.extensions["status_service"].stop()
+            app.extensions["credential_store"].lock()
         self.temporary_directory.cleanup()
 
-    def test_dashboard_is_served(self):
-        response = self.client.get("/")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertIn(b"Gefundene Clients", response.data)
-
-    def upload(self, authorization=None, origin="https://localhost"):
-        headers = {"Origin": origin}
-        if authorization is not None:
-            encoded = base64.b64encode(
-                f"controller:{authorization}".encode()
-            ).decode()
-            headers["Authorization"] = f"Basic {encoded}"
-        return self.client.post(
-            f"/api/v1/clients/{CLIENT_ID}/certificate",
-            data={"certificate": (bytes_file(), "client.pem")},
-            headers=headers,
-            content_type="multipart/form-data",
+    def make_app(self):
+        return create_app(
+            discovery=FakeDiscovery(),
+            certificate_directory=self.certificate_directory,
+            state_file=self.state_file,
+            poll_interval_seconds=3600,
+            status_reader=self.read_status,
         )
 
-    def test_lists_discovered_client_and_certificate_state(self):
-        response = self.client.get("/api/v1/clients")
+    def read_status(
+        self,
+        client_id,
+        hostname,
+        port,
+        certificate_path,
+        api_user,
+        api_password,
+    ):
+        self.status_requests.append(
+            (
+                client_id,
+                hostname,
+                port,
+                certificate_path,
+                api_user,
+                api_password,
+            )
+        )
+        return STATUS_RESPONSE
+
+    def post_json(self, path, payload, origin="https://localhost"):
+        return self.client.post(
+            path,
+            json=payload,
+            headers={"Origin": origin},
+            base_url="https://localhost",
+        )
+
+    def initialize(self):
+        return self.post_json(
+            "/api/v1/security/unlock",
+            {
+                "setupToken": self.app.extensions["setup_token"],
+                "masterPassphrase": MASTER_PASSPHRASE,
+                "confirmMasterPassphrase": MASTER_PASSPHRASE,
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+            },
+        )
+
+    def test_dashboard_and_security_status_are_available_while_locked(self):
+        dashboard = self.client.get("/", base_url="https://localhost")
+        security = self.client.get(
+            "/api/v1/security", base_url="https://localhost"
+        )
+
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn(b'id="security-panel"', dashboard.data)
+        self.assertEqual(security.status_code, 200)
+        self.assertEqual(
+            security.get_json(),
+            {
+                "initialized": False,
+                "unlocked": False,
+                "serviceActive": False,
+                "minimumPassphraseLength": 16,
+                "discoveryError": None,
+            },
+        )
+
+    def test_initialization_encrypts_secrets_and_starts_status_service(self):
+        response = self.initialize()
+        encrypted_data = self.state_file.read_bytes()
 
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()
-        self.assertEqual(result["clients"][0]["hostname"], f"{CLIENT_ID}.local")
-        self.assertEqual(result["clients"][0]["addresses"], ["192.168.1.12"])
-        self.assertFalse(result["clients"][0]["certificateUploaded"])
+        self.assertTrue(self.app.extensions["status_service"].is_running)
+        self.assertNotIn(MASTER_PASSPHRASE.encode(), encrypted_data)
+        self.assertNotIn(API_PASSWORD.encode(), encrypted_data)
+        self.assertEqual(self.state_file.stat().st_mode & 0o777, 0o600)
+
+    def test_wrong_passphrase_does_not_start_status_service(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.post_json("/api/v1/security/lock", {})
+        response = self.post_json(
+            "/api/v1/security/unlock",
+            {"masterPassphrase": "this is the wrong passphrase"},
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(self.app.extensions["credential_store"].is_unlocked)
+        self.assertFalse(self.app.extensions["status_service"].is_running)
+
+    def test_repeated_wrong_passphrases_are_temporarily_rate_limited(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.post_json("/api/v1/security/lock", {})
+        store = self.app.extensions["credential_store"]
+        with patch.object(
+            store,
+            "unlock",
+            side_effect=InvalidPassphrase("wrong"),
+        ):
+            responses = [
+                self.post_json(
+                    "/api/v1/security/unlock",
+                    {"masterPassphrase": "wrong passphrase"},
+                )
+                for _ in range(5)
+            ]
+            rate_limited = self.post_json(
+                "/api/v1/security/unlock",
+                {"masterPassphrase": "another wrong passphrase"},
+            )
+
+        self.assertTrue(all(response.status_code == 401 for response in responses))
+        self.assertEqual(rate_limited.status_code, 429)
+        self.assertEqual(rate_limited.headers["Retry-After"], "30")
+
+    def test_restart_requires_unlock_again(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.app.extensions["status_service"].stop()
+        self.app.extensions["credential_store"].lock()
+        restarted_app = self.make_app()
+
+        response = restarted_app.test_client().get(
+            "/api/v1/security", base_url="https://localhost"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["initialized"])
+        self.assertFalse(response.get_json()["unlocked"])
+        self.assertFalse(response.get_json()["serviceActive"])
+        restarted_app.extensions["status_service"].stop()
+        restarted_app.extensions["credential_store"].lock()
+
+    def test_status_polling_requires_uploaded_certificate_and_encrypts_response(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.certificate_directory.mkdir(parents=True)
+        (self.certificate_directory / f"{CLIENT_ID}.pem").write_bytes(
+            CERTIFICATE_PEM
+        )
+
+        self.app.extensions["status_service"].poll_once()
+
+        response = self.client.get(
+            "/api/v1/clients", base_url="https://localhost"
+        )
+        status = response.get_json()["clients"][0]["status"]
+        encrypted_data = self.state_file.read_bytes()
+
+        self.assertEqual(self.status_requests[0][0:3], (CLIENT_ID, f"{CLIENT_ID}.local", 443))
+        self.assertEqual(self.status_requests[0][4:], ("HomeNodes", API_PASSWORD))
+        self.assertEqual(status["data"], STATUS_RESPONSE)
+        self.assertIsNotNone(status["lastSuccessAt"])
+        self.assertNotIn(API_PASSWORD.encode(), encrypted_data)
+        self.assertNotIn(b'"temperatureC":21.5', encrypted_data)
+
+    def test_status_data_is_not_returned_to_locked_sessions(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.app.extensions["status_service"].stop()
+        self.app.extensions["credential_store"].lock()
+        anonymous_client = self.app.test_client()
+
+        response = anonymous_client.get(
+            "/api/v1/clients", base_url="https://localhost"
+        )
+
+        self.assertIsNone(response.get_json()["clients"][0]["status"])
+        self.assertFalse(response.get_json()["unlocked"])
+
+    def test_updates_shared_credentials_without_returning_them(self):
+        self.assertEqual(self.initialize().status_code, 200)
+
+        response = self.post_json(
+            "/api/v1/security/credentials",
+            {"apiUser": "NewUser", "apiPassword": "new-shared-password"},
+        )
+        credentials = self.app.extensions["credential_store"].credentials()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("apiPassword", response.get_json())
+        self.assertEqual(credentials, ("NewUser", "new-shared-password"))
+
+    def test_lock_stops_polling_and_invalidates_session(self):
+        self.assertEqual(self.initialize().status_code, 200)
+
+        response = self.post_json("/api/v1/security/lock", {})
+        clients_response = self.client.get(
+            "/api/v1/clients", base_url="https://localhost"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.app.extensions["status_service"].is_running)
+        self.assertFalse(clients_response.get_json()["unlocked"])
+        self.assertIsNone(clients_response.get_json()["clients"][0]["status"])
+
+    def test_mutations_require_same_origin_https_and_unlocked_session(self):
+        locked_upload = self.client.post(
+            f"/api/v1/clients/{CLIENT_ID}/certificate",
+            data={"certificate": (BytesFile(CERTIFICATE_PEM), "client.pem")},
+            headers={"Origin": "https://localhost"},
+            content_type="multipart/form-data",
+            base_url="https://localhost",
+        )
+        cross_origin_setup = self.post_json(
+            "/api/v1/security/unlock",
+            {
+                "setupToken": self.app.extensions["setup_token"],
+                "masterPassphrase": MASTER_PASSPHRASE,
+                "confirmMasterPassphrase": MASTER_PASSPHRASE,
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+            },
+            origin="https://attacker.example",
+        )
+        insecure_setup = self.client.post(
+            "/api/v1/security/unlock",
+            json={
+                "setupToken": self.app.extensions["setup_token"],
+                "masterPassphrase": MASTER_PASSPHRASE,
+                "confirmMasterPassphrase": MASTER_PASSPHRASE,
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+            },
+            headers={"Origin": "http://localhost"},
+            base_url="https://localhost",
+        )
+
+        self.assertEqual(locked_upload.status_code, 423)
+        self.assertEqual(cross_origin_setup.status_code, 403)
+        self.assertEqual(insecure_setup.status_code, 403)
+        self.assertFalse(self.state_file.exists())
+
+    def test_first_initialization_requires_one_time_setup_token(self):
+        response = self.post_json(
+            "/api/v1/security/unlock",
+            {
+                "setupToken": "incorrect-token",
+                "masterPassphrase": MASTER_PASSPHRASE,
+                "confirmMasterPassphrase": MASTER_PASSPHRASE,
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+            },
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(self.state_file.exists())
 
     @patch("app.ssl.SSLContext.load_verify_locations")
-    def test_uploads_public_certificate_only_after_authentication(
+    def test_uploads_public_certificate_only_while_unlocked(
         self, load_verify_locations
     ):
-        response = self.upload(authorization="test-upload-password")
+        self.assertEqual(self.initialize().status_code, 200)
+        response = self.client.post(
+            f"/api/v1/clients/{CLIENT_ID}/certificate",
+            data={"certificate": (BytesFile(CERTIFICATE_PEM), "client.pem")},
+            headers={"Origin": "https://localhost"},
+            content_type="multipart/form-data",
+            base_url="https://localhost",
+        )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(
-            (self.certificate_directory / f"{CLIENT_ID}.pem").is_file()
-        )
         self.assertEqual(
             (self.certificate_directory / f"{CLIENT_ID}.pem").read_bytes(),
             CERTIFICATE_PEM,
         )
         load_verify_locations.assert_called_once()
 
-    def test_rejects_missing_authentication_and_cross_origin_uploads(self):
-        unauthenticated = self.upload()
-        cross_origin = self.upload(
-            authorization="test-upload-password",
-            origin="https://attacker.example",
-        )
-
-        self.assertEqual(unauthenticated.status_code, 401)
-        self.assertEqual(cross_origin.status_code, 403)
-        self.assertEqual(list(self.certificate_directory.iterdir()), [])
-
     @patch("app.ssl.SSLContext.load_verify_locations")
     def test_rejects_private_keys_and_invalid_certificates(
         self, load_verify_locations
     ):
-        private_key_response = self.client.post(
+        self.assertEqual(self.initialize().status_code, 200)
+        private_key = self.client.post(
             f"/api/v1/clients/{CLIENT_ID}/certificate",
             data={
                 "certificate": (
-                    bytes_file(
+                    BytesFile(
                         b"-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n"
                         b"-----END PRIVATE KEY-----\n"
                     ),
                     "client.pem",
                 )
             },
-            headers={
-                "Authorization": self.authorization_header(),
-                "Origin": "https://localhost",
-            },
+            headers={"Origin": "https://localhost"},
             content_type="multipart/form-data",
+            base_url="https://localhost",
         )
         load_verify_locations.side_effect = ssl.SSLError("invalid certificate")
-        invalid_certificate_response = self.upload(
-            authorization="test-upload-password"
-        )
-
-        self.assertEqual(private_key_response.status_code, 400)
-        self.assertEqual(invalid_certificate_response.status_code, 400)
-        self.assertEqual(list(self.certificate_directory.iterdir()), [])
-
-    def test_only_currently_discovered_clients_can_receive_certificates(self):
-        response = self.client.post(
-            "/api/v1/clients/not-discovered/certificate",
-            data={"certificate": (bytes_file(), "client.pem")},
-            headers={
-                "Authorization": self.authorization_header(),
-                "Origin": "https://localhost",
-            },
+        invalid_certificate = self.client.post(
+            f"/api/v1/clients/{CLIENT_ID}/certificate",
+            data={"certificate": (BytesFile(CERTIFICATE_PEM), "client.pem")},
+            headers={"Origin": "https://localhost"},
             content_type="multipart/form-data",
+            base_url="https://localhost",
         )
 
-        self.assertEqual(response.status_code, 404)
-
-    def authorization_header(self):
-        encoded = base64.b64encode(
-            b"controller:test-upload-password"
-        ).decode()
-        return f"Basic {encoded}"
+        self.assertEqual(private_key.status_code, 400)
+        self.assertEqual(invalid_certificate.status_code, 400)
+        self.assertFalse(
+            (self.certificate_directory / f"{CLIENT_ID}.pem").exists()
+        )
 
 
 class BytesFile:
@@ -159,10 +364,6 @@ class BytesFile:
         content = self.content[self.position : self.position + size]
         self.position += len(content)
         return content
-
-
-def bytes_file(content=CERTIFICATE_PEM):
-    return BytesFile(content)
 
 
 if __name__ == "__main__":

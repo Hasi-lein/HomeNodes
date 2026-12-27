@@ -4,22 +4,34 @@ import hmac
 import logging
 import os
 import re
+import secrets
 import ssl
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, session
 from waitress import serve
 
 from client_discovery import CLIENT_ID_PATTERN, MdnsClientDiscovery
+from credential_store import (
+    EncryptedStateError,
+    EncryptedStateStore,
+    InvalidPassphrase,
+    MIN_PASSPHRASE_LENGTH,
+)
+from device_client import read_client_status
+from status_service import ClientStatusService, StatusReader
 
 
 LOG = logging.getLogger("homenodes.raspi_4b")
 MAX_CERTIFICATE_BYTES = 64 * 1024
-UPLOAD_USERNAME = "controller"
 PRIVATE_KEY_MARKER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+MAX_FAILED_UNLOCKS = 5
+UNLOCK_LOCKOUT_SECONDS = 30
 
 
 class Discovery(Protocol):
@@ -29,25 +41,191 @@ class Discovery(Protocol):
 def create_app(
     discovery: Discovery | None = None,
     certificate_directory: str | Path | None = None,
-    upload_password: str | None = None,
+    state_file: str | Path | None = None,
+    poll_interval_seconds: float = 60.0,
+    status_reader: StatusReader = read_client_status,
 ) -> Flask:
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 2 * MAX_CERTIFICATE_BYTES
-    app.extensions["mdns_discovery"] = discovery
-    app.extensions["certificate_directory"] = Path(
+    app.secret_key = secrets.token_bytes(32)
+    app.config.update(
+        MAX_CONTENT_LENGTH=2 * MAX_CERTIFICATE_BYTES,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SECURE=True,
+        SESSION_COOKIE_SAMESITE="Strict",
+    )
+    certificate_path = Path(
         certificate_directory
         or os.environ.get("CERTIFICATE_DIR", "/certs/clients")
     )
-    app.extensions["certificate_upload_password"] = (
-        upload_password
-        if upload_password is not None
-        else os.environ.get("CERTIFICATE_UPLOAD_PASSWORD", "")
+    encrypted_state = EncryptedStateStore(
+        state_file or os.environ.get(
+            "STATE_FILE", "/data/controller-state.enc"
+        )
     )
+    status_service = ClientStatusService(
+        discovery=discovery,
+        certificate_directory=certificate_path,
+        state_store=encrypted_state,
+        interval_seconds=poll_interval_seconds,
+        status_reader=status_reader,
+    )
+    app.extensions["mdns_discovery"] = discovery
+    app.extensions["certificate_directory"] = certificate_path
+    app.extensions["credential_store"] = encrypted_state
+    app.extensions["status_service"] = status_service
     app.extensions["discovery_error"] = None
+    app.extensions["unlock_token"] = None
+    app.extensions["unlock_attempt_lock"] = threading.Lock()
+    app.extensions["unlock_failures"] = 0
+    app.extensions["unlock_blocked_until"] = 0.0
+    setup_token = (
+        secrets.token_urlsafe(32)
+        if not encrypted_state.is_initialized
+        else None
+    )
+    app.extensions["setup_token"] = setup_token
 
     @app.get("/")
     def dashboard():
         return render_template("index.html")
+
+    @app.get("/api/v1/security")
+    def security_status():
+        return jsonify(
+            {
+                "initialized": encrypted_state.is_initialized,
+                "unlocked": _has_unlock_session(app),
+                "serviceActive": status_service.is_running,
+                "minimumPassphraseLength": MIN_PASSPHRASE_LENGTH,
+                "discoveryError": app.extensions["discovery_error"],
+            }
+        )
+
+    @app.post("/api/v1/security/unlock")
+    def unlock():
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+
+        if encrypted_state.is_initialized:
+            retry_after = _unlock_retry_after(app)
+            if retry_after > 0:
+                response = jsonify({"error": "Zu viele Fehlversuche; bitte warten."})
+                response.headers["Retry-After"] = str(retry_after)
+                return response, 429
+            if set(payload) != {"masterPassphrase"}:
+                return jsonify({"error": "Provide only masterPassphrase"}), 400
+            try:
+                encrypted_state.unlock(payload["masterPassphrase"])
+            except InvalidPassphrase as error:
+                _record_failed_unlock(app)
+                return jsonify({"error": str(error)}), 401
+            except EncryptedStateError as error:
+                LOG.error("Could not unlock controller state: %s", error)
+                return jsonify({"error": "Encrypted controller data is invalid"}), 500
+            except (OSError, TypeError, ValueError) as error:
+                LOG.error("Could not read controller state: %s", error)
+                return jsonify({"error": "Could not read encrypted controller data"}), 500
+            _reset_unlock_failures(app)
+        else:
+            required_fields = {
+                "setupToken",
+                "masterPassphrase",
+                "confirmMasterPassphrase",
+                "apiUser",
+                "apiPassword",
+            }
+            if set(payload) != required_fields:
+                return jsonify(
+                    {"error": "Provide master passphrase and shared API credentials"}
+                ), 400
+            expected_setup_token = app.extensions["setup_token"]
+            provided_setup_token = payload["setupToken"]
+            if (
+                not isinstance(expected_setup_token, str)
+                or not isinstance(provided_setup_token, str)
+                or not hmac.compare_digest(
+                    provided_setup_token.encode("utf-8"),
+                    expected_setup_token.encode("utf-8"),
+                )
+            ):
+                return jsonify({"error": "Invalid one-time setup token"}), 401
+            passphrase = payload["masterPassphrase"]
+            if passphrase != payload["confirmMasterPassphrase"]:
+                return jsonify({"error": "Master-Passphrasen stimmen nicht überein"}), 400
+            try:
+                encrypted_state.initialize(
+                    passphrase,
+                    payload["apiUser"],
+                    payload["apiPassword"],
+                )
+                app.extensions["setup_token"] = None
+            except FileExistsError:
+                return jsonify(
+                    {"error": "Controller state was initialized concurrently"}
+                ), 409
+            except (OSError, TypeError, ValueError) as error:
+                return jsonify({"error": str(error)}), 400
+
+        try:
+            status_service.start()
+        except (OSError, RuntimeError, ValueError) as error:
+            encrypted_state.lock()
+            LOG.exception("Could not start client status service")
+            return jsonify({"error": f"Could not start status service: {error}"}), 500
+
+        token = secrets.token_urlsafe(32)
+        app.extensions["unlock_token"] = token
+        session.clear()
+        session["unlockToken"] = token
+        LOG.info("Controller unlocked; status polling is active")
+        return jsonify(
+            {
+                "unlocked": True,
+                "serviceActive": True,
+                "message": "Controller entsperrt; Statusabfragen sind aktiv.",
+            }
+        )
+
+    @app.post("/api/v1/security/lock")
+    def lock():
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Controller is locked"}), 423
+        try:
+            status_service.stop()
+        except RuntimeError as error:
+            LOG.error("Could not stop client status service: %s", error)
+            return jsonify({"error": "Could not safely stop status service"}), 500
+        encrypted_state.lock()
+        app.extensions["unlock_token"] = None
+        session.clear()
+        LOG.info("Controller locked")
+        return jsonify({"unlocked": False, "serviceActive": False})
+
+    @app.post("/api/v1/security/credentials")
+    def update_credentials():
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        if set(payload) != {"apiUser", "apiPassword"}:
+            return jsonify({"error": "Provide apiUser and apiPassword"}), 400
+        try:
+            encrypted_state.update_credentials(
+                payload["apiUser"],
+                payload["apiPassword"],
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOG.error("Could not update encrypted API credentials: %s", error)
+            return jsonify({"error": str(error)}), 400
+        return jsonify({"message": "API-Zugangsdaten verschlüsselt gespeichert."})
 
     @app.get("/api/v1/clients")
     def clients():
@@ -57,26 +235,36 @@ def create_app(
             if discovery_instance is not None
             else {}
         )
-        certificate_directory = app.extensions["certificate_directory"]
+        certificate_directory: Path = app.extensions["certificate_directory"]
+        has_session = _has_unlock_session(app)
+        statuses = encrypted_state.statuses() if has_session else {}
         result = []
         for client_id, details in sorted(discovered.items()):
+            client_status = statuses.get(client_id)
             result.append(
                 {
                     **details,
                     "certificateUploaded": (
                         certificate_directory / f"{client_id}.pem"
                     ).is_file(),
+                    "status": client_status if has_session else None,
                 }
             )
         return jsonify(
             {
                 "clients": result,
                 "discoveryError": app.extensions["discovery_error"],
+                "serviceActive": status_service.is_running,
+                "unlocked": has_session,
             }
         )
 
     @app.post("/api/v1/clients/<client_id>/certificate")
     def upload_certificate(client_id: str):
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
         discovery_instance = app.extensions["mdns_discovery"]
         discovered = (
             discovery_instance.snapshot()
@@ -89,49 +277,16 @@ def create_app(
         ):
             return jsonify({"error": "Unknown or currently undiscovered client"}), 404
 
-        password = app.extensions["certificate_upload_password"]
-        if not password:
-            return jsonify(
-                {"error": "Certificate upload password is not configured"}
-            ), 503
-        authorization = request.authorization
-        if (
-            authorization is None
-            or authorization.type.lower() != "basic"
-            or not hmac.compare_digest(
-                authorization.username.encode("utf-8"),
-                UPLOAD_USERNAME.encode("utf-8"),
-            )
-            or not hmac.compare_digest(
-                authorization.password.encode("utf-8"),
-                password.encode("utf-8"),
-            )
-        ):
-            response = jsonify({"error": "Authentication required"})
-            response.headers["WWW-Authenticate"] = (
-                'Basic realm="HomeNodes certificate upload"'
-            )
-            return response, 401
-
-        origin = request.headers.get("Origin")
-        if not origin:
-            return jsonify({"error": "Same-origin upload required"}), 403
-        origin_url = urlsplit(origin)
-        if (
-            origin_url.scheme != "https"
-            or origin_url.netloc != request.host
-            or origin_url.path
-            or origin_url.query
-            or origin_url.fragment
-        ):
-            return jsonify({"error": "Same-origin upload required"}), 403
-
+        if not request.mimetype == "multipart/form-data":
+            return jsonify({"error": "Upload a PEM certificate file"}), 415
         uploaded_file = request.files.get("certificate")
         if uploaded_file is None:
             return jsonify({"error": "Select a PEM certificate file"}), 400
         certificate = uploaded_file.read(MAX_CERTIFICATE_BYTES + 1)
         if not certificate or len(certificate) > MAX_CERTIFICATE_BYTES:
-            return jsonify({"error": "Certificate must be between 1 byte and 64 KiB"}), 400
+            return jsonify(
+                {"error": "Certificate must be between 1 byte and 64 KiB"}
+            ), 400
         try:
             certificate_text = certificate.decode("ascii")
             if (
@@ -150,9 +305,9 @@ def create_app(
             ), 400
 
         certificate_directory: Path = app.extensions["certificate_directory"]
-        certificate_directory.mkdir(parents=True, exist_ok=True)
         temporary_path: str | None = None
         try:
+            certificate_directory.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 prefix=".certificate-",
@@ -161,10 +316,15 @@ def create_app(
             ) as temporary_file:
                 temporary_path = temporary_file.name
                 temporary_file.write(certificate)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
             os.replace(
                 temporary_path,
                 certificate_directory / f"{client_id}.pem",
             )
+        except OSError as error:
+            LOG.error("Could not store client certificate for %s: %s", client_id, error)
+            return jsonify({"error": "Could not store client certificate"}), 500
         finally:
             if temporary_path is not None and os.path.exists(temporary_path):
                 os.unlink(temporary_path)
@@ -174,7 +334,7 @@ def create_app(
             {
                 "clientId": client_id,
                 "certificateUploaded": True,
-                "message": "Zertifikat hinterlegt; TLS-Hostname wird beim API-Aufruf geprüft.",
+                "message": "Öffentliches Zertifikat gespeichert.",
             }
         )
 
@@ -185,11 +345,81 @@ def create_app(
     return app
 
 
+def _json_object() -> dict[str, object] | None:
+    if not request.is_json:
+        return None
+    payload = request.get_json(silent=True)
+    return payload if isinstance(payload, dict) else None
+
+
+def _same_origin_https_request() -> bool:
+    origin = request.headers.get("Origin")
+    if not origin:
+        return False
+    try:
+        origin_url = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        origin_url.scheme == "https"
+        and origin_url.netloc == request.host
+        and not origin_url.path
+        and not origin_url.query
+        and not origin_url.fragment
+    )
+
+
+def _has_unlock_session(app: Flask) -> bool:
+    active_token = app.extensions["unlock_token"]
+    session_token = session.get("unlockToken")
+    return (
+        active_token is not None
+        and isinstance(session_token, str)
+        and hmac.compare_digest(session_token, active_token)
+        and app.extensions["credential_store"].is_unlocked
+    )
+
+
+def _unlock_retry_after(app: Flask) -> int:
+    with app.extensions["unlock_attempt_lock"]:
+        remaining = app.extensions["unlock_blocked_until"] - time.monotonic()
+        return max(0, int(remaining + 0.999))
+
+
+def _record_failed_unlock(app: Flask) -> None:
+    with app.extensions["unlock_attempt_lock"]:
+        app.extensions["unlock_failures"] += 1
+        if app.extensions["unlock_failures"] >= MAX_FAILED_UNLOCKS:
+            app.extensions["unlock_blocked_until"] = (
+                time.monotonic() + UNLOCK_LOCKOUT_SECONDS
+            )
+            app.extensions["unlock_failures"] = 0
+
+
+def _reset_unlock_failures(app: Flask) -> None:
+    with app.extensions["unlock_attempt_lock"]:
+        app.extensions["unlock_failures"] = 0
+        app.extensions["unlock_blocked_until"] = 0.0
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    try:
+        poll_interval_seconds = float(
+            os.environ.get("STATUS_POLL_INTERVAL_SECONDS", "60")
+        )
+    except ValueError as error:
+        raise SystemExit(
+            "STATUS_POLL_INTERVAL_SECONDS must be a positive number"
+        ) from error
+    if poll_interval_seconds <= 0:
+        raise SystemExit(
+            "STATUS_POLL_INTERVAL_SECONDS must be a positive number"
+        )
+
     discovery = MdnsClientDiscovery()
     try:
         discovery.start()
@@ -199,14 +429,24 @@ def main() -> None:
     else:
         discovery_error = None
 
-    app = create_app(discovery=discovery)
+    app = create_app(
+        discovery=discovery,
+        poll_interval_seconds=poll_interval_seconds,
+    )
     app.extensions["discovery_error"] = discovery_error
+    setup_token = app.extensions["setup_token"]
+    if setup_token is not None:
+        LOG.warning("One-time first-run setup token: %s", setup_token)
     bind_host = os.environ.get("APP_BIND_HOST", "127.0.0.1")
     LOG.info("Starting HomeNodes client list on %s:8000", bind_host)
     try:
         serve(app, host=bind_host, port=8000, threads=4)
     finally:
-        discovery.close()
+        try:
+            app.extensions["status_service"].stop()
+        finally:
+            app.extensions["credential_store"].lock()
+            discovery.close()
 
 
 if __name__ == "__main__":

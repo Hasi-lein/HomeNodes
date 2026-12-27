@@ -4,13 +4,14 @@ services:
     container_name: homenodes-raspi-4b
     restart: unless-stopped
     network_mode: host
-    env_file:
-      - .env
     environment:
       APP_BIND_HOST: "127.0.0.1"
       CERTIFICATE_DIR: /certs/clients
+      STATE_FILE: /data/controller-state.enc
+      STATUS_POLL_INTERVAL_SECONDS: "60"
     volumes:
       - ./certs/clients:/certs/clients
+      - ./data:/data
 
   https:
     image: caddy:2-alpine

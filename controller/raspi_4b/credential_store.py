@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import secrets
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+
+FORMAT_VERSION = 1
+MIN_PASSPHRASE_LENGTH = 16
+KDF_SALT_BYTES = 16
+GCM_NONCE_BYTES = 12
+KDF_N = 2**15
+KDF_R = 8
+KDF_P = 1
+ASSOCIATED_DATA = b"homenodes-raspi-4b-state-v1"
+
+
+class InvalidPassphrase(ValueError):
+    pass
+
+
+class EncryptedStateError(RuntimeError):
+    pass
+
+
+class EncryptedStateStore:
+    def __init__(self, file_path: str | Path) -> None:
+        self.path = Path(file_path)
+        self._lock = threading.RLock()
+        self._salt: bytes | None = None
+        self._key: bytearray | None = None
+        self._state: dict[str, Any] | None = None
+
+    @property
+    def is_unlocked(self) -> bool:
+        with self._lock:
+            return self._key is not None and self._state is not None
+
+    @property
+    def is_initialized(self) -> bool:
+        return self.path.is_file()
+
+    def initialize(
+        self,
+        passphrase: str,
+        api_user: str,
+        api_password: str,
+    ) -> None:
+        self._validate_credentials(passphrase, api_user, api_password)
+        with self._lock:
+            if self.path.exists():
+                raise FileExistsError("Encrypted controller state already exists")
+            salt = secrets.token_bytes(KDF_SALT_BYTES)
+            key = self._derive_key(passphrase, salt)
+            state = {
+                "apiUser": api_user,
+                "apiPassword": api_password,
+                "statuses": {},
+            }
+            try:
+                self._write_encrypted_state(key, salt, state)
+            except OSError:
+                self._clear_key(key)
+                raise
+            self._salt = salt
+            self._key = key
+            self._state = state
+
+    def unlock(self, passphrase: str) -> None:
+        if not isinstance(passphrase, str) or not passphrase:
+            raise InvalidPassphrase("Master-Passphrase fehlt")
+        with self._lock:
+            try:
+                envelope = json.loads(self.path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(envelope, dict)
+                    or envelope.get("version") != FORMAT_VERSION
+                ):
+                    raise EncryptedStateError(
+                        "Unsupported encrypted controller state format"
+                    )
+                salt = base64.b64decode(envelope["salt"], validate=True)
+                nonce = base64.b64decode(envelope["nonce"], validate=True)
+                ciphertext = base64.b64decode(
+                    envelope["ciphertext"], validate=True
+                )
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as error:
+                if isinstance(error, EncryptedStateError):
+                    raise
+                raise EncryptedStateError(
+                    f"Could not read encrypted controller state: {error}"
+                ) from error
+            if (
+                len(salt) != KDF_SALT_BYTES
+                or len(nonce) != GCM_NONCE_BYTES
+                or len(ciphertext) < 16
+            ):
+                raise EncryptedStateError(
+                    "Encrypted controller state has invalid field lengths"
+                )
+
+            key = self._derive_key(passphrase, salt)
+            try:
+                plaintext = AESGCM(bytes(key)).decrypt(
+                    nonce, ciphertext, ASSOCIATED_DATA
+                )
+            except InvalidTag as error:
+                self._clear_key(key)
+                raise InvalidPassphrase(
+                    "Master-Passphrase ist falsch oder Datei beschädigt"
+                ) from error
+            try:
+                state = json.loads(plaintext)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                self._clear_key(key)
+                raise EncryptedStateError(
+                    "Decrypted controller state is invalid"
+                ) from error
+            try:
+                self._validate_state(state)
+            except EncryptedStateError:
+                self._clear_key(key)
+                raise
+            self._salt = salt
+            self._key = key
+            self._state = state
+
+    def lock(self) -> None:
+        with self._lock:
+            if self._key is not None:
+                self._clear_key(self._key)
+            self._key = None
+            self._salt = None
+            self._state = None
+
+    def credentials(self) -> tuple[str, str]:
+        with self._lock:
+            state = self._require_state()
+            return state["apiUser"], state["apiPassword"]
+
+    def update_credentials(self, api_user: str, api_password: str) -> None:
+        if (
+            not isinstance(api_user, str)
+            or not api_user.strip()
+            or ":" in api_user
+            or not isinstance(api_password, str)
+            or not api_password
+        ):
+            raise ValueError("API-Benutzer und Passwort müssen gesetzt sein")
+        with self._lock:
+            state = self._require_state()
+            updated_state = dict(state)
+            updated_state["apiUser"] = api_user
+            updated_state["apiPassword"] = api_password
+            self._persist_state(updated_state)
+            self._state = updated_state
+
+    def statuses(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            state = self._require_state()
+            return {
+                client_id: dict(status)
+                for client_id, status in state["statuses"].items()
+            }
+
+    def record_status(
+        self,
+        client_id: str,
+        data: dict[str, Any] | None,
+        error: str | None,
+        sampled_at: str,
+    ) -> None:
+        with self._lock:
+            state = self._require_state()
+            updated_state = dict(state)
+            statuses = dict(state["statuses"])
+            previous = statuses.get(client_id, {})
+            entry: dict[str, Any] = {
+                "lastAttemptAt": sampled_at,
+                "lastError": error,
+                "data": previous.get("data"),
+                "lastSuccessAt": previous.get("lastSuccessAt"),
+            }
+            if data is not None:
+                entry["data"] = data
+                entry["lastSuccessAt"] = sampled_at
+            statuses[client_id] = entry
+            updated_state["statuses"] = statuses
+            self._persist_state(updated_state)
+            self._state = updated_state
+
+    def _require_state(self) -> dict[str, Any]:
+        if self._key is None or self._salt is None or self._state is None:
+            raise RuntimeError("Controller is locked")
+        return self._state
+
+    @staticmethod
+    def _validate_credentials(
+        passphrase: str, api_user: str, api_password: str
+    ) -> None:
+        if (
+            not isinstance(passphrase, str)
+            or len(passphrase) < MIN_PASSPHRASE_LENGTH
+        ):
+            raise ValueError(
+                f"Master-Passphrase muss mindestens "
+                f"{MIN_PASSPHRASE_LENGTH} Zeichen lang sein"
+            )
+        if (
+            not isinstance(api_user, str)
+            or not api_user.strip()
+            or ":" in api_user
+            or not isinstance(api_password, str)
+            or not api_password
+        ):
+            raise ValueError("API-Benutzer und Passwort müssen gesetzt sein")
+
+    @staticmethod
+    def _validate_state(state: object) -> None:
+        if (
+            not isinstance(state, dict)
+            or not isinstance(state.get("apiUser"), str)
+            or not state["apiUser"]
+            or not isinstance(state.get("apiPassword"), str)
+            or not state["apiPassword"]
+            or not isinstance(state.get("statuses"), dict)
+        ):
+            raise EncryptedStateError(
+                "Decrypted controller state has an invalid structure"
+            )
+
+    @staticmethod
+    def _derive_key(passphrase: str, salt: bytes) -> bytearray:
+        return bytearray(
+            Scrypt(
+                salt=salt,
+                length=32,
+                n=KDF_N,
+                r=KDF_R,
+                p=KDF_P,
+            ).derive(passphrase.encode("utf-8"))
+        )
+
+    @staticmethod
+    def _clear_key(key: bytearray | bytes) -> None:
+        if isinstance(key, bytearray):
+            for index in range(len(key)):
+                key[index] = 0
+
+    def _persist_state(self, state: dict[str, Any]) -> None:
+        self._require_state()
+        key = bytes(self._key)
+        self._write_encrypted_state(key, self._salt, state)
+
+    def _write_encrypted_state(
+        self,
+        key: bytes | bytearray,
+        salt: bytes,
+        state: dict[str, Any],
+    ) -> None:
+        nonce = secrets.token_bytes(GCM_NONCE_BYTES)
+        plaintext = json.dumps(
+            state,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        ciphertext = AESGCM(bytes(key)).encrypt(
+            nonce, plaintext, ASSOCIATED_DATA
+        )
+        envelope = json.dumps(
+            {
+                "version": FORMAT_VERSION,
+                "salt": base64.b64encode(salt).decode("ascii"),
+                "nonce": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".controller-state-",
+                dir=self.path.parent,
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                os.chmod(temporary_path, 0o600)
+                temporary_file.write(envelope)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, self.path)
+            temporary_path = None
+            os.chmod(self.path, 0o600)
+        finally:
+            if temporary_path is not None and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
