@@ -2,6 +2,7 @@ const securityPanel = document.getElementById("security-panel");
 const discoveryMessage = document.getElementById("discovery-message");
 const clientList = document.getElementById("client-list");
 const refreshButton = document.getElementById("refresh-clients");
+let refreshTimer = null;
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -259,6 +260,15 @@ function renderSecurity(security) {
   securityPanel.append(description, actions, createCredentialsForm());
 }
 
+function updateRefreshTimer(unlocked) {
+  if (unlocked && refreshTimer === null) {
+    refreshTimer = window.setInterval(refreshDashboard, 15000);
+  } else if (!unlocked && refreshTimer !== null) {
+    window.clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
 function createCertificateForm(client) {
   const form = createElement("form", "certificate-form");
   const fileLabel = createElement(
@@ -397,6 +407,7 @@ async function refreshDashboard() {
     if (!clientsResponse.ok) {
       throw new Error(clients.error || `HTTP ${clientsResponse.status}`);
     }
+    updateRefreshTimer(security.unlocked);
     renderSecurity(security);
     discoveryMessage.hidden = !clients.discoveryError;
     discoveryMessage.textContent = clients.discoveryError
@@ -431,4 +442,3 @@ async function refreshDashboard() {
 
 refreshButton.addEventListener("click", refreshDashboard);
 refreshDashboard();
-window.setInterval(refreshDashboard, 15000);
