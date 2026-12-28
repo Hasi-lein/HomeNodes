@@ -86,12 +86,15 @@ guarantee that all copies of secrets are immediately erased from memory.
 ## Configure clients and inspect status
 
 After unlocking, configure each discovered client separately in its client
-card. Enter that ESP32's API username and password, upload its **public server
+card using its gear button. The certificate icon indicates whether a
+certificate is installed; hover it for the status. In that client's settings,
+enter the ESP32's API username and password, upload its **public server
 certificate**, and choose a polling interval from 15 seconds to 3600 seconds
 (60 seconds by default). Do not upload a private key. The file is stored
 locally at `certs/clients/<CLIENT_ID>.pem`, outside Git. Updating credentials
 here changes only the controller's stored credentials; it does not change the
-password on the ESP32.
+password on the ESP32. Sensor visibility and history settings in the dialog
+are limited to that same client.
 
 Only clients with saved credentials and an uploaded certificate are polled.
 Each request is restricted to HTTPS `GET /api/v1/status` and uses that client's
@@ -104,7 +107,7 @@ their forms. Current sensor values are shown individually according to their
 per-value visibility settings; the raw sensor JSON is not shown in the client
 cards.
 
-Open **Werte** in the dashboard to configure discovered sensor values:
+Open a client's **gear** menu to configure only that client's sensor values:
 
 - **Aus** hides the value and pauses logging; existing history is retained.
 - **Ein** shows the current value and its name without recording history.
@@ -115,8 +118,6 @@ Open **Werte** in the dashboard to configure discovered sensor values:
 - **Löschen** deletes that value's history and switches it to **Aus**.
 - Graphs and tables keep at most 10–1000 entries per value (100 by default).
   Each value can be shown at 25%, 50%, or 100% of the available card width.
-  API credentials and the client polling interval are configured in this same
-  settings menu.
 
 Settings and histories are encrypted in `data/controller-state.enc`.
 Collection starts on the next successful status response after selecting

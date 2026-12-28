@@ -2,11 +2,14 @@ const securityPanel = document.getElementById("security-panel");
 const discoveryMessage = document.getElementById("discovery-message");
 const clientList = document.getElementById("client-list");
 const refreshButton = document.getElementById("refresh-clients");
-const valueSettingsButton = document.getElementById("value-settings-button");
 const valueSettingsDialog = document.getElementById("value-settings-dialog");
+const valueSettingsTitle = document.getElementById("value-settings-title");
 const valueSettingsList = document.getElementById("value-settings-list");
 const valueSettingsFeedback = document.getElementById("value-settings-feedback");
 const clientSettingsList = document.getElementById("client-settings-list");
+const certificateSettingsForm = document.getElementById(
+  "certificate-settings-form",
+);
 const closeValueSettingsButton = document.getElementById("close-value-settings");
 const clientCards = new Map();
 let refreshTimer = null;
@@ -618,20 +621,32 @@ function createClientCard(client, unlocked) {
   const title = createElement("h2", "", client.hostname);
   const address = createElement("p", "client-address");
   identity.append(title, address);
-  const badge = createElement("span", "client-status");
-  heading.append(identity, badge);
+  const headerActions = createElement("div", "client-header-actions");
+  const certificateStatus = createElement("span", "certificate-status-icon");
+  certificateStatus.setAttribute("role", "img");
+  const settingsButton = createElement(
+    "button",
+    "secondary-button client-settings-button",
+    "⚙",
+  );
+  settingsButton.type = "button";
+  settingsButton.addEventListener("click", () => {
+    valueSettingsDialog.showModal();
+    loadValueSettings(client.id);
+  });
+  headerActions.append(certificateStatus, settingsButton);
+  heading.append(identity, headerActions);
   const details = createElement("p", "service-details");
   const statusContainer = createElement("div", "client-status-content");
-  const controls = createElement("div", "client-controls");
-  card.append(heading, details, statusContainer, controls);
+  card.append(heading, details, statusContainer);
   const entry = {
     element: card,
     title,
     address,
-    badge,
+    certificateStatus,
+    settingsButton,
     details,
     statusContainer,
-    controls,
     unlocked: null,
     timer: null,
     timerInterval: null,
@@ -650,12 +665,21 @@ function updateClientCard(client, unlocked, updateStatus = true) {
   entry.title.textContent = client.hostname;
   entry.address.textContent =
     (client.addresses || []).join(", ") || "IP-Adresse unbekannt";
-  entry.badge.textContent = client.certificateUploaded
+  const certificateLabel = client.certificateUploaded
     ? "Zertifikat hinterlegt"
     : "Zertifikat fehlt";
-  entry.badge.className = client.certificateUploaded
-    ? "client-status status-configured"
-    : "client-status";
+  entry.certificateStatus.textContent = client.certificateUploaded ? "✓" : "!";
+  entry.certificateStatus.title = certificateLabel;
+  entry.certificateStatus.setAttribute("aria-label", certificateLabel);
+  entry.certificateStatus.className = client.certificateUploaded
+    ? "certificate-status-icon status-configured"
+    : "certificate-status-icon";
+  entry.settingsButton.hidden = !unlocked;
+  entry.settingsButton.title = `Einstellungen für ${client.hostname}`;
+  entry.settingsButton.setAttribute(
+    "aria-label",
+    `Einstellungen für ${client.hostname}`,
+  );
   entry.details.textContent = `HTTPS-Dienst · Port ${client.port}`;
   if (accessChanged || updateStatus) {
     if (unlocked) {
@@ -671,10 +695,6 @@ function updateClientCard(client, unlocked, updateStatus = true) {
     }
   }
   if (accessChanged) {
-    entry.controls.replaceChildren();
-    if (unlocked) {
-      entry.controls.append(createCertificateForm(client));
-    }
     entry.unlocked = unlocked;
   }
   if (unlocked) {
@@ -872,7 +892,7 @@ function createValueSettingsRow(value) {
       if (clientEntry) {
         await refreshClient(value.clientId);
       }
-      await loadValueSettings(false, false);
+      await loadValueSettings(value.clientId, false);
     } catch (error) {
       feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
       feedback.classList.add("is-error");
@@ -920,26 +940,22 @@ function renderValueSettings(values) {
   }
 }
 
-function renderClientSettings(clients) {
+function renderClientSettings(client) {
   clientSettingsList.replaceChildren();
-  if (clients.length === 0) {
-    clientSettingsList.append(
-      createElement(
-        "p",
-        "client-list-message",
-        "Aktuell sind keine Clients per mDNS gefunden.",
-      ),
-    );
-    return;
-  }
-  for (const client of clients) {
-    clientSettingsList.append(createSettingsForm(client));
-  }
+  clientSettingsList.append(createSettingsForm(client));
+  certificateSettingsForm.replaceChildren(createCertificateForm(client));
 }
 
-async function loadValueSettings(showLoading = true, updateClients = true) {
+async function loadValueSettings(clientId, showLoading = true) {
   if (showLoading) {
     valueSettingsFeedback.textContent = "";
+    valueSettingsTitle.textContent = "Einstellungen";
+    clientSettingsList.replaceChildren(
+      createElement("p", "client-list-message", "Client-Einstellungen werden geladen …"),
+    );
+    certificateSettingsForm.replaceChildren(
+      createElement("p", "client-list-message", "Zertifikatstatus wird geladen …"),
+    );
     valueSettingsList.replaceChildren(
       createElement("p", "client-list-message", "Messwerte werden geladen …"),
     );
@@ -959,17 +975,25 @@ async function loadValueSettings(showLoading = true, updateClients = true) {
     if (!clientsResponse.ok) {
       throw new Error(clients.error || `HTTP ${clientsResponse.status}`);
     }
-    if (updateClients) {
-      renderClientSettings(clients.clients);
+    const client = clients.clients.find((item) => item.id === clientId);
+    if (!client) {
+      throw new Error("Client ist nicht mehr verfügbar.");
     }
-    renderValueSettings(settings.values);
+    valueSettingsTitle.textContent = `Einstellungen · ${client.hostname}`;
+    renderClientSettings(client);
+    renderValueSettings(
+      settings.values.filter((value) => value.clientId === clientId),
+    );
   } catch (error) {
+    const message = `Einstellungen konnten nicht geladen werden: ${error.message}`;
+    clientSettingsList.replaceChildren(
+      createElement("p", "client-list-message is-error", message),
+    );
+    certificateSettingsForm.replaceChildren(
+      createElement("p", "client-list-message is-error", message),
+    );
     valueSettingsList.replaceChildren(
-      createElement(
-        "p",
-        "client-list-message is-error",
-        `Einstellungen konnten nicht geladen werden: ${error.message}`,
-      ),
+      createElement("p", "client-list-message is-error", message),
     );
   }
 }
@@ -991,7 +1015,6 @@ async function refreshDashboard() {
     }
     updateRefreshTimer(security.unlocked);
     renderSecurity(security);
-    valueSettingsButton.hidden = !security.unlocked;
     discoveryMessage.hidden = !clients.discoveryError;
     discoveryMessage.textContent = clients.discoveryError
       ? `mDNS-Erkennung fehlgeschlagen: ${clients.discoveryError}`
@@ -1006,10 +1029,6 @@ async function refreshDashboard() {
 }
 
 refreshButton.addEventListener("click", refreshDashboard);
-valueSettingsButton.addEventListener("click", () => {
-  valueSettingsDialog.showModal();
-  loadValueSettings();
-});
 closeValueSettingsButton.addEventListener("click", () => {
   valueSettingsDialog.close();
 });

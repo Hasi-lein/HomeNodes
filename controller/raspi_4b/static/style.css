@@ -230,6 +230,42 @@ h1 {
   color: #356746;
 }
 
+.client-header-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.certificate-status-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 1px solid #f0dfb8;
+  border-radius: 50%;
+  background: #fff3d8;
+  color: #805d13;
+  font-size: 1rem;
+  font-weight: 750;
+}
+
+.certificate-status-icon.status-configured {
+  border-color: #c9dfce;
+  background: #e4eee6;
+  color: #356746;
+}
+
+.client-settings-button {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  font-size: 1.15rem;
+}
+
 .service-details {
   margin: 14px 0;
 }
@@ -407,12 +443,7 @@ h1 {
   font-size: 1rem;
 }
 
-.client-settings-list {
-  display: grid;
-  gap: 14px;
-}
-
-.client-settings-list .client-settings-form {
+#client-settings-list .client-settings-form {
   margin-top: 0;
 }
 
@@ -595,7 +626,4 @@ h1 {
     grid-column: auto;
   }
 
-  .client-heading {
-    flex-direction: column;
-  }
 }

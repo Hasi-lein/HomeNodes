@@ -144,6 +144,9 @@ class ClientDashboardTests(unittest.TestCase):
 
         self.assertEqual(dashboard.status_code, 200)
         self.assertIn(b'id="security-panel"', dashboard.data)
+        self.assertIn(b'id="value-settings-dialog"', dashboard.data)
+        self.assertIn(b'id="certificate-settings-form"', dashboard.data)
+        self.assertNotIn(b'id="value-settings-button"', dashboard.data)
         self.assertEqual(security.status_code, 200)
         self.assertEqual(
             security.get_json(),

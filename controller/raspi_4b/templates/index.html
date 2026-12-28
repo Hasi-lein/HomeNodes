@@ -28,9 +28,6 @@
       <div class="client-list-heading">
         <h2>Clients</h2>
         <div class="client-list-actions">
-          <button id="value-settings-button" class="secondary-button" type="button" hidden>
-            ⚙ Einstellungen
-          </button>
           <button id="refresh-clients" class="secondary-button" type="button">
             Aktualisieren
           </button>
@@ -57,15 +54,24 @@
       </p>
       <p id="value-settings-feedback" class="form-feedback" aria-live="polite"></p>
       <section class="value-settings-group client-settings-section">
-        <h3>API-Zugangsdaten und Aktualisierung</h3>
+        <h3>HTTPS-Zertifikat</h3>
         <p class="value-settings-group-title">
-          Zugangsdaten und Abrufintervall werden je Client gespeichert.
+          Öffentliches Zertifikat des Clients im PEM-Format hochladen.
         </p>
-        <div id="client-settings-list" class="client-settings-list">
-          <p class="client-list-message">Clients werden geladen …</p>
+        <div id="certificate-settings-form">
+          <p class="client-list-message">Zertifikatstatus wird geladen …</p>
         </div>
       </section>
-      <h3 class="value-settings-section-title">Sensorwerte</h3>
+      <section class="value-settings-group client-settings-section">
+        <h3>API-Zugangsdaten und Aktualisierung</h3>
+        <p class="value-settings-group-title">
+          Diese Zugangsdaten und das Abrufintervall gelten nur für diesen Client.
+        </p>
+        <div id="client-settings-list">
+          <p class="client-list-message">Client-Einstellungen werden geladen …</p>
+        </div>
+      </section>
+      <h3 class="value-settings-section-title">Sensorwerte dieses Clients</h3>
       <div id="value-settings-list" class="value-settings-list">
         <p class="client-list-message">Messwerte werden geladen …</p>
       </div>
