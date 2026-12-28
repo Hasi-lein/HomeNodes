@@ -49,15 +49,15 @@ On first visit, initialize the controller in the dashboard:
   encrypted state has not yet been initialized. If the app restarts before
   initialization, use the most recent token.
 - Choose a unique master passphrase with at least 16 characters.
-- Enter the shared API username and password configured on the ESP32 clients.
-- Submit the one-time setup token with those values. This prevents another
+- Submit the one-time setup token with the passphrase. This prevents another
   device on the LAN from claiming an uninitialized controller.
 
 The controller derives an encryption key from the master passphrase using
-scrypt and encrypts the credentials and latest raw status responses with
-AES-256-GCM. The encrypted file is stored at `data/controller-state.enc` with
-restricted file permissions. The passphrase and key are kept in process memory
-only; they are not put in `.env`, container environment variables, or logs.
+scrypt and encrypts each client's credentials, polling interval, and latest
+raw status response with AES-256-GCM. The encrypted file is stored at
+`data/controller-state.enc` with restricted file permissions. The passphrase
+and key are kept in process memory only; they are not put in `.env`, container
+environment variables, or logs.
 
 After any container restart, update, or Pi reboot, open the dashboard and enter
 the same master passphrase to unlock the controller and restart polling. Until
@@ -85,22 +85,35 @@ guarantee that all copies of secrets are immediately erased from memory.
 
 ## Configure clients and inspect status
 
-After unlocking, upload each discovered ESP32's **public server certificate**
-in its client card. Do not upload a private key. The file is stored locally at
-`certs/clients/<CLIENT_ID>.pem`, outside Git.
+After unlocking, configure each discovered client separately in its client
+card. Enter that ESP32's API username and password, upload its **public server
+certificate**, and choose a polling interval from 15 seconds to 3600 seconds
+(60 seconds by default). Do not upload a private key. The file is stored
+locally at `certs/clients/<CLIENT_ID>.pem`, outside Git. Updating credentials
+here changes only the controller's stored credentials; it does not change the
+password on the ESP32.
 
-The controller polls discovered clients every 60 seconds. Each request is
-restricted to HTTPS `GET /api/v1/status`, uses the same API credentials, and
-connects to the IPv4 address from the mDNS announcement. TLS SNI and
-certificate hostname verification still use the announced `<CLIENT_ID>.local`
-hostname. This avoids depending on the host's DNS resolver for `.local` names.
-The complete JSON object returned by the client is shown in the dashboard and
-saved as the latest response in the encrypted state file. No history or
-interpretation of the client-specific response schema is implemented yet.
+Only clients with saved credentials and an uploaded certificate are polled.
+Each request is restricted to HTTPS `GET /api/v1/status` and uses that client's
+own credentials. It connects to the IPv4 address from the mDNS announcement.
+TLS SNI and certificate hostname verification still use the announced
+`<CLIENT_ID>.local` hostname. This avoids depending on the host's DNS resolver
+for `.local` names. The client cards load their individual status detail over
+AJAX, at the configured per-client interval, without replacing other cards or
+their forms. The complete JSON object returned by the client is shown in the
+dashboard and saved as the latest response in the encrypted state file. No
+history or interpretation of the client-specific response schema is
+implemented yet.
 
 The dashboard and API-changing forms require HTTPS and same-origin requests.
-API credentials can be replaced from the dashboard while unlocked; the values
-are never read back to the browser.
+Per-client API credentials can be replaced from the dashboard while unlocked;
+the values are never read back to the browser.
+
+If the encrypted state file was created by an earlier controller version, its
+shared API credentials are copied to clients discovered after unlocking. If no
+clients are currently discovered, the legacy credentials remain encrypted in
+the state and are migrated when a client is discovered. Existing status
+responses are retained.
 
 ## Updates and backups
 

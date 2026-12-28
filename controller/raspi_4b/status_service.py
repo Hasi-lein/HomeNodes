@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -30,15 +31,11 @@ class ClientStatusService:
         discovery: Discovery | None,
         certificate_directory: str | Path,
         state_store: EncryptedStateStore,
-        interval_seconds: float = 60.0,
         status_reader: StatusReader = read_client_status,
     ) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("Status polling interval must be positive")
         self.discovery = discovery
         self.certificate_directory = Path(certificate_directory)
         self.state_store = state_store
-        self.interval_seconds = interval_seconds
         self.status_reader = status_reader
         self._lock = threading.Lock()
         self._stop_event: threading.Event | None = None
@@ -85,81 +82,147 @@ class ClientStatusService:
             return
         if self.discovery is None:
             return
-        api_user, api_password = self.state_store.credentials()
-        for client_id, details in sorted(self.discovery.snapshot().items()):
+        discovered = self.discovery.snapshot()
+        client_ids = [
+            client_id
+            for client_id in discovered
+            if isinstance(client_id, str)
+            and CLIENT_ID_PATTERN.fullmatch(client_id)
+        ]
+        self.state_store.ensure_clients(client_ids)
+        for client_id, details in sorted(discovered.items()):
             if (
                 not self.state_store.is_unlocked
                 or (stop_event is not None and stop_event.is_set())
             ):
                 return
-            sampled_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             if (
                 not isinstance(client_id, str)
                 or not CLIENT_ID_PATTERN.fullmatch(client_id)
             ):
                 continue
-            certificate_path = self.certificate_directory / f"{client_id}.pem"
-            if not certificate_path.is_file():
-                self.state_store.record_status(
-                    client_id,
-                    None,
-                    "Client-Zertifikat wurde noch nicht hinterlegt",
-                    sampled_at,
-                )
+            credentials = self.state_store.client_credentials(client_id)
+            if credentials is None:
                 continue
-            hostname = details.get("hostname")
-            port = details.get("port")
-            addresses = details.get("addresses")
-            if (
-                not isinstance(hostname, str)
-                or isinstance(port, bool)
-                or not isinstance(port, int)
-                or not isinstance(addresses, list)
-                or not all(isinstance(address, str) for address in addresses)
-            ):
-                self.state_store.record_status(
-                    client_id,
-                    None,
-                    "Ungültige mDNS-Dienstinformationen",
-                    sampled_at,
-                )
-                continue
-            try:
-                data = self.status_reader(
-                    client_id,
-                    hostname,
-                    port,
-                    addresses,
-                    str(certificate_path),
-                    api_user,
-                    api_password,
-                )
-            except (DeviceApiError, OSError, RuntimeError, ValueError) as error:
-                self.state_store.record_status(
-                    client_id,
-                    None,
-                    str(error),
-                    sampled_at,
-                )
-                LOG.warning(
-                    "Could not read status from %s: %s",
-                    client_id,
-                    error,
-                )
-            else:
-                self.state_store.record_status(
-                    client_id,
-                    data,
-                    None,
-                    sampled_at,
-                )
+            self._poll_client(client_id, details, credentials)
+
+    def _poll_client(
+        self,
+        client_id: str,
+        details: dict[str, object],
+        credentials: tuple[str, str],
+    ) -> None:
+        api_user, api_password = credentials
+        sampled_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        certificate_path = self.certificate_directory / f"{client_id}.pem"
+        if not certificate_path.is_file():
+            self.state_store.record_status(
+                client_id,
+                None,
+                "Client-Zertifikat wurde noch nicht hinterlegt",
+                sampled_at,
+            )
+            return
+        hostname = details.get("hostname")
+        port = details.get("port")
+        addresses = details.get("addresses")
+        if (
+            not isinstance(hostname, str)
+            or isinstance(port, bool)
+            or not isinstance(port, int)
+            or not isinstance(addresses, list)
+            or not all(isinstance(address, str) for address in addresses)
+        ):
+            self.state_store.record_status(
+                client_id,
+                None,
+                "Ungültige mDNS-Dienstinformationen",
+                sampled_at,
+            )
+            return
+        try:
+            data = self.status_reader(
+                client_id,
+                hostname,
+                port,
+                addresses,
+                str(certificate_path),
+                api_user,
+                api_password,
+            )
+        except (DeviceApiError, OSError, RuntimeError, ValueError) as error:
+            self.state_store.record_status(
+                client_id,
+                None,
+                str(error),
+                sampled_at,
+            )
+            LOG.warning(
+                "Could not read status from %s: %s",
+                client_id,
+                error,
+            )
+        else:
+            self.state_store.record_status(
+                client_id,
+                data,
+                None,
+                sampled_at,
+            )
 
     def _run(self, stop_event: threading.Event) -> None:
+        next_poll: dict[str, tuple[float, int]] = {}
         while not stop_event.is_set():
-            try:
-                self.poll_once(stop_event)
-            except (OSError, RuntimeError, ValueError):
-                if self.state_store.is_unlocked:
-                    LOG.exception("Status poller could not persist or process data")
-            if stop_event.wait(self.interval_seconds):
+            if not self.state_store.is_unlocked or self.discovery is None:
+                next_poll.clear()
+            else:
+                try:
+                    discovered = self.discovery.snapshot()
+                    client_ids = [
+                        client_id
+                        for client_id in discovered
+                        if isinstance(client_id, str)
+                        and CLIENT_ID_PATTERN.fullmatch(client_id)
+                    ]
+                    self.state_store.ensure_clients(client_ids)
+                    now = time.monotonic()
+                    present_ids = set(client_ids)
+                    next_poll = {
+                        client_id: due
+                        for client_id, due in next_poll.items()
+                        if client_id in present_ids
+                    }
+                    for client_id in sorted(client_ids):
+                        if stop_event.is_set() or not self.state_store.is_unlocked:
+                            return
+                        credentials = self.state_store.client_credentials(client_id)
+                        if credentials is None:
+                            next_poll.pop(client_id, None)
+                            continue
+                        settings = self.state_store.client_settings(client_id)
+                        interval_seconds = settings["refreshIntervalSeconds"]
+                        scheduled = next_poll.get(client_id)
+                        due = (
+                            now
+                            if scheduled is None
+                            or scheduled[1] != interval_seconds
+                            else scheduled[0]
+                        )
+                        if now < due:
+                            next_poll[client_id] = (due, interval_seconds)
+                            continue
+                        self._poll_client(
+                            client_id,
+                            discovered[client_id],
+                            credentials,
+                        )
+                        next_poll[client_id] = (
+                            time.monotonic()
+                            + interval_seconds,
+                            interval_seconds,
+                        )
+                except (OSError, RuntimeError, ValueError):
+                    if self.state_store.is_unlocked:
+                        LOG.exception("Status poller could not persist or process data")
+            if stop_event.wait(1.0):
                 return

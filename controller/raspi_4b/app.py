@@ -18,6 +18,7 @@ from waitress import serve
 
 from client_discovery import CLIENT_ID_PATTERN, MdnsClientDiscovery
 from credential_store import (
+    DEFAULT_REFRESH_INTERVAL_SECONDS,
     EncryptedStateError,
     EncryptedStateStore,
     InvalidPassphrase,
@@ -42,7 +43,6 @@ def create_app(
     discovery: Discovery | None = None,
     certificate_directory: str | Path | None = None,
     state_file: str | Path | None = None,
-    poll_interval_seconds: float = 60.0,
     status_reader: StatusReader = read_client_status,
 ) -> Flask:
     app = Flask(__name__)
@@ -66,7 +66,6 @@ def create_app(
         discovery=discovery,
         certificate_directory=certificate_path,
         state_store=encrypted_state,
-        interval_seconds=poll_interval_seconds,
         status_reader=status_reader,
     )
     app.extensions["mdns_discovery"] = discovery
@@ -98,6 +97,33 @@ def create_app(
                 "serviceActive": status_service.is_running,
                 "minimumPassphraseLength": MIN_PASSPHRASE_LENGTH,
                 "discoveryError": app.extensions["discovery_error"],
+            }
+        )
+
+    @app.get("/api/v1/clients/<client_id>")
+    def client_detail(client_id: str):
+        discovery_instance = app.extensions["mdns_discovery"]
+        discovered = (
+            discovery_instance.snapshot()
+            if discovery_instance is not None
+            else {}
+        )
+        if (
+            not CLIENT_ID_PATTERN.fullmatch(client_id)
+            or client_id not in discovered
+        ):
+            return jsonify({"error": "Unknown or currently undiscovered client"}), 404
+        has_session = _has_unlock_session(app)
+        if has_session:
+            encrypted_state.ensure_clients([client_id])
+        return jsonify(
+            {
+                "client": client_payload(
+                    client_id,
+                    discovered[client_id],
+                    has_session,
+                ),
+                "unlocked": has_session,
             }
         )
 
@@ -134,12 +160,10 @@ def create_app(
                 "setupToken",
                 "masterPassphrase",
                 "confirmMasterPassphrase",
-                "apiUser",
-                "apiPassword",
             }
             if set(payload) != required_fields:
                 return jsonify(
-                    {"error": "Provide master passphrase and shared API credentials"}
+                    {"error": "Provide setup token and master passphrase"}
                 ), 400
             expected_setup_token = app.extensions["setup_token"]
             provided_setup_token = payload["setupToken"]
@@ -158,8 +182,6 @@ def create_app(
             try:
                 encrypted_state.initialize(
                     passphrase,
-                    payload["apiUser"],
-                    payload["apiPassword"],
                 )
                 app.extensions["setup_token"] = None
             except FileExistsError:
@@ -206,26 +228,85 @@ def create_app(
         LOG.info("Controller locked")
         return jsonify({"unlocked": False, "serviceActive": False})
 
-    @app.post("/api/v1/security/credentials")
-    def update_credentials():
+    @app.post("/api/v1/clients/<client_id>/settings")
+    def update_client_settings(client_id: str):
         if not _same_origin_https_request():
             return jsonify({"error": "Same-origin HTTPS request required"}), 403
         if not _has_unlock_session(app):
             return jsonify({"error": "Unlock the controller first"}), 423
+        discovery_instance = app.extensions["mdns_discovery"]
+        discovered = (
+            discovery_instance.snapshot()
+            if discovery_instance is not None
+            else {}
+        )
+        if (
+            not CLIENT_ID_PATTERN.fullmatch(client_id)
+            or client_id not in discovered
+        ):
+            return jsonify({"error": "Unknown or currently undiscovered client"}), 404
         payload = _json_object()
         if payload is None:
             return jsonify({"error": "Content-Type must be application/json"}), 415
-        if set(payload) != {"apiUser", "apiPassword"}:
-            return jsonify({"error": "Provide apiUser and apiPassword"}), 400
+        if set(payload) != {
+            "apiUser",
+            "apiPassword",
+            "refreshIntervalSeconds",
+        }:
+            return jsonify(
+                {
+                    "error": (
+                        "Provide apiUser, apiPassword, and "
+                        "refreshIntervalSeconds"
+                    )
+                }
+            ), 400
         try:
-            encrypted_state.update_credentials(
+            encrypted_state.update_client_settings(
+                client_id,
                 payload["apiUser"],
                 payload["apiPassword"],
+                payload["refreshIntervalSeconds"],
             )
         except (OSError, TypeError, ValueError) as error:
-            LOG.error("Could not update encrypted API credentials: %s", error)
+            LOG.error(
+                "Could not update encrypted settings for %s: %s",
+                client_id,
+                error,
+            )
             return jsonify({"error": str(error)}), 400
-        return jsonify({"message": "API-Zugangsdaten verschlüsselt gespeichert."})
+        return jsonify(
+            {
+                "message": (
+                    "Client-Zugangsdaten und Aktualisierungsintervall "
+                    "verschlüsselt gespeichert."
+                )
+            }
+        )
+
+    def client_payload(client_id: str, details: dict[str, object], unlocked: bool):
+        certificate_directory: Path = app.extensions["certificate_directory"]
+        settings = (
+            encrypted_state.client_settings(client_id)
+            if unlocked
+            else {
+                "credentialConfigured": False,
+                "refreshIntervalSeconds": DEFAULT_REFRESH_INTERVAL_SECONDS,
+            }
+        )
+        status_data = (
+            encrypted_state.statuses().get(client_id)
+            if unlocked
+            else None
+        )
+        return {
+            **details,
+            "certificateUploaded": (
+                certificate_directory / f"{client_id}.pem"
+            ).is_file(),
+            **settings,
+            "status": status_data,
+        }
 
     @app.get("/api/v1/clients")
     def clients():
@@ -235,21 +316,22 @@ def create_app(
             if discovery_instance is not None
             else {}
         )
-        certificate_directory: Path = app.extensions["certificate_directory"]
         has_session = _has_unlock_session(app)
-        statuses = encrypted_state.statuses() if has_session else {}
-        result = []
-        for client_id, details in sorted(discovered.items()):
-            client_status = statuses.get(client_id)
-            result.append(
-                {
-                    **details,
-                    "certificateUploaded": (
-                        certificate_directory / f"{client_id}.pem"
-                    ).is_file(),
-                    "status": client_status if has_session else None,
-                }
+        if has_session:
+            encrypted_state.ensure_clients(
+                [
+                    client_id
+                    for client_id in discovered
+                    if isinstance(client_id, str)
+                    and CLIENT_ID_PATTERN.fullmatch(client_id)
+                ]
             )
+        result = [
+            client_payload(client_id, details, has_session)
+            for client_id, details in sorted(discovered.items())
+            if isinstance(client_id, str)
+            and CLIENT_ID_PATTERN.fullmatch(client_id)
+        ]
         return jsonify(
             {
                 "clients": result,
@@ -407,19 +489,6 @@ def main() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    try:
-        poll_interval_seconds = float(
-            os.environ.get("STATUS_POLL_INTERVAL_SECONDS", "60")
-        )
-    except ValueError as error:
-        raise SystemExit(
-            "STATUS_POLL_INTERVAL_SECONDS must be a positive number"
-        ) from error
-    if poll_interval_seconds <= 0:
-        raise SystemExit(
-            "STATUS_POLL_INTERVAL_SECONDS must be a positive number"
-        )
-
     discovery = MdnsClientDiscovery()
     try:
         discovery.start()
@@ -431,7 +500,6 @@ def main() -> None:
 
     app = create_app(
         discovery=discovery,
-        poll_interval_seconds=poll_interval_seconds,
     )
     app.extensions["discovery_error"] = discovery_error
     setup_token = app.extensions["setup_token"]

@@ -16,6 +16,9 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 FORMAT_VERSION = 1
 MIN_PASSPHRASE_LENGTH = 16
+MIN_REFRESH_INTERVAL_SECONDS = 15
+MAX_REFRESH_INTERVAL_SECONDS = 3600
+DEFAULT_REFRESH_INTERVAL_SECONDS = 60
 KDF_SALT_BYTES = 16
 GCM_NONCE_BYTES = 12
 KDF_N = 2**15
@@ -52,18 +55,15 @@ class EncryptedStateStore:
     def initialize(
         self,
         passphrase: str,
-        api_user: str,
-        api_password: str,
     ) -> None:
-        self._validate_credentials(passphrase, api_user, api_password)
+        self._validate_passphrase(passphrase)
         with self._lock:
             if self.path.exists():
                 raise FileExistsError("Encrypted controller state already exists")
             salt = secrets.token_bytes(KDF_SALT_BYTES)
             key = self._derive_key(passphrase, salt)
             state = {
-                "apiUser": api_user,
-                "apiPassword": api_password,
+                "clients": {},
                 "statuses": {},
             }
             try:
@@ -149,25 +149,113 @@ class EncryptedStateStore:
             self._salt = None
             self._state = None
 
-    def credentials(self) -> tuple[str, str]:
+    def ensure_clients(self, client_ids: list[str]) -> None:
         with self._lock:
             state = self._require_state()
-            return state["apiUser"], state["apiPassword"]
+            updated_state = dict(state)
+            clients = {
+                client_id: dict(settings)
+                for client_id, settings in state.get("clients", {}).items()
+            }
+            legacy_user = state.get("apiUser")
+            legacy_password = state.get("apiPassword")
+            changed = "clients" not in state
+            for client_id in client_ids:
+                if client_id not in clients:
+                    clients[client_id] = {}
+                    changed = True
+                settings = clients[client_id]
+                if "refreshIntervalSeconds" not in settings:
+                    settings["refreshIntervalSeconds"] = (
+                        DEFAULT_REFRESH_INTERVAL_SECONDS
+                    )
+                    changed = True
+                if (
+                    isinstance(legacy_user, str)
+                    and isinstance(legacy_password, str)
+                    and "apiUser" not in settings
+                    and "apiPassword" not in settings
+                ):
+                    settings["apiUser"] = legacy_user
+                    settings["apiPassword"] = legacy_password
+                    changed = True
 
-    def update_credentials(self, api_user: str, api_password: str) -> None:
+            if (
+                isinstance(legacy_user, str)
+                and isinstance(legacy_password, str)
+                and client_ids
+            ):
+                updated_state.pop("apiUser", None)
+                updated_state.pop("apiPassword", None)
+                changed = True
+            if changed:
+                updated_state["clients"] = clients
+                self._persist_state(updated_state)
+                self._state = updated_state
+
+    def client_settings(self, client_id: str) -> dict[str, Any]:
+        with self._lock:
+            state = self._require_state()
+            settings = state.get("clients", {}).get(client_id, {})
+            return {
+                "credentialConfigured": (
+                    isinstance(settings.get("apiUser"), str)
+                    and bool(settings["apiUser"])
+                    and isinstance(settings.get("apiPassword"), str)
+                    and bool(settings["apiPassword"])
+                ),
+                "refreshIntervalSeconds": settings.get(
+                    "refreshIntervalSeconds", DEFAULT_REFRESH_INTERVAL_SECONDS
+                ),
+            }
+
+    def client_credentials(self, client_id: str) -> tuple[str, str] | None:
+        with self._lock:
+            state = self._require_state()
+            settings = state.get("clients", {}).get(client_id, {})
+            api_user = settings.get("apiUser")
+            api_password = settings.get("apiPassword")
+            if not isinstance(api_user, str) or not isinstance(api_password, str):
+                return None
+            return api_user, api_password
+
+    def update_client_settings(
+        self,
+        client_id: str,
+        api_user: str,
+        api_password: str,
+        refresh_interval_seconds: int,
+    ) -> None:
         if (
             not isinstance(api_user, str)
             or not api_user.strip()
             or ":" in api_user
             or not isinstance(api_password, str)
             or not api_password
+            or isinstance(refresh_interval_seconds, bool)
+            or not isinstance(refresh_interval_seconds, int)
+            or not MIN_REFRESH_INTERVAL_SECONDS
+            <= refresh_interval_seconds
+            <= MAX_REFRESH_INTERVAL_SECONDS
         ):
-            raise ValueError("API-Benutzer und Passwort müssen gesetzt sein")
+            raise ValueError(
+                "API-Zugangsdaten oder Aktualisierungsintervall sind ungültig"
+            )
         with self._lock:
             state = self._require_state()
             updated_state = dict(state)
-            updated_state["apiUser"] = api_user
-            updated_state["apiPassword"] = api_password
+            clients = {
+                key: dict(settings)
+                for key, settings in state.get("clients", {}).items()
+            }
+            clients[client_id] = {
+                "apiUser": api_user,
+                "apiPassword": api_password,
+                "refreshIntervalSeconds": refresh_interval_seconds,
+            }
+            updated_state["clients"] = clients
+            updated_state.pop("apiUser", None)
+            updated_state.pop("apiPassword", None)
             self._persist_state(updated_state)
             self._state = updated_state
 
@@ -211,9 +299,7 @@ class EncryptedStateStore:
         return self._state
 
     @staticmethod
-    def _validate_credentials(
-        passphrase: str, api_user: str, api_password: str
-    ) -> None:
+    def _validate_passphrase(passphrase: str) -> None:
         if (
             not isinstance(passphrase, str)
             or len(passphrase) < MIN_PASSPHRASE_LENGTH
@@ -222,28 +308,58 @@ class EncryptedStateStore:
                 f"Master-Passphrase muss mindestens "
                 f"{MIN_PASSPHRASE_LENGTH} Zeichen lang sein"
             )
-        if (
-            not isinstance(api_user, str)
-            or not api_user.strip()
-            or ":" in api_user
-            or not isinstance(api_password, str)
-            or not api_password
-        ):
-            raise ValueError("API-Benutzer und Passwort müssen gesetzt sein")
 
     @staticmethod
     def _validate_state(state: object) -> None:
         if (
             not isinstance(state, dict)
-            or not isinstance(state.get("apiUser"), str)
-            or not state["apiUser"]
-            or not isinstance(state.get("apiPassword"), str)
-            or not state["apiPassword"]
             or not isinstance(state.get("statuses"), dict)
+            or not isinstance(state.get("clients", {}), dict)
         ):
             raise EncryptedStateError(
                 "Decrypted controller state has an invalid structure"
             )
+        has_legacy_credentials = (
+            "apiUser" in state or "apiPassword" in state
+        )
+        if has_legacy_credentials and (
+            not isinstance(state.get("apiUser"), str)
+            or not state["apiUser"]
+            or not isinstance(state.get("apiPassword"), str)
+            or not state["apiPassword"]
+        ):
+            raise EncryptedStateError(
+                "Decrypted controller state has invalid legacy credentials"
+            )
+        for settings in state.get("clients", {}).values():
+            if (
+                not isinstance(settings, dict)
+                or (
+                    ("apiUser" in settings) != ("apiPassword" in settings)
+                )
+                or (
+                    "apiUser" in settings
+                    and (
+                        not isinstance(settings.get("apiUser"), str)
+                        or not settings["apiUser"]
+                        or not isinstance(settings.get("apiPassword"), str)
+                        or not settings["apiPassword"]
+                    )
+                )
+                or (
+                    "refreshIntervalSeconds" in settings
+                    and (
+                        isinstance(settings["refreshIntervalSeconds"], bool)
+                        or not isinstance(settings["refreshIntervalSeconds"], int)
+                        or not MIN_REFRESH_INTERVAL_SECONDS
+                        <= settings["refreshIntervalSeconds"]
+                        <= MAX_REFRESH_INTERVAL_SECONDS
+                    )
+                )
+            ):
+                raise EncryptedStateError(
+                    "Decrypted controller state has invalid client settings"
+                )
 
     @staticmethod
     def _derive_key(passphrase: str, salt: bytes) -> bytearray:

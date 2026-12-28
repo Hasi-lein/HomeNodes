@@ -1,3 +1,4 @@
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,8 +20,15 @@ class EncryptedStateStoreTests(unittest.TestCase):
         self.store.lock()
         self.temporary_directory.cleanup()
 
-    def test_encrypts_credentials_and_statuses_and_restores_them_after_unlock(self):
-        self.store.initialize(MASTER_PASSPHRASE, "HomeNodes", API_PASSWORD)
+    def test_encrypts_client_settings_and_statuses_and_restores_after_unlock(self):
+        self.store.initialize(MASTER_PASSPHRASE)
+        self.store.ensure_clients(["esp32-one"])
+        self.store.update_client_settings(
+            "esp32-one",
+            "HomeNodes",
+            API_PASSWORD,
+            90,
+        )
         self.store.record_status(
             "esp32-one",
             {"client": {"clientId": "esp32-one"}},
@@ -37,8 +45,12 @@ class EncryptedStateStoreTests(unittest.TestCase):
         self.store.unlock(MASTER_PASSPHRASE)
 
         self.assertEqual(
-            self.store.credentials(),
+            self.store.client_credentials("esp32-one"),
             ("HomeNodes", API_PASSWORD),
+        )
+        self.assertEqual(
+            self.store.client_settings("esp32-one")["refreshIntervalSeconds"],
+            90,
         )
         self.assertEqual(
             self.store.statuses()["esp32-one"]["data"],
@@ -46,7 +58,7 @@ class EncryptedStateStoreTests(unittest.TestCase):
         )
 
     def test_rejects_wrong_passphrase_and_short_initial_passphrase(self):
-        self.store.initialize(MASTER_PASSPHRASE, "HomeNodes", API_PASSWORD)
+        self.store.initialize(MASTER_PASSPHRASE)
         self.store.lock()
 
         with self.assertRaises(InvalidPassphrase):
@@ -54,14 +66,76 @@ class EncryptedStateStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mindestens 16 Zeichen"):
             EncryptedStateStore(
                 Path(self.temporary_directory.name) / "other.enc"
-            ).initialize("too short", "HomeNodes", API_PASSWORD)
+            ).initialize("too short")
 
     def test_status_update_is_not_visible_when_locked(self):
-        self.store.initialize(MASTER_PASSPHRASE, "HomeNodes", API_PASSWORD)
+        self.store.initialize(MASTER_PASSPHRASE)
         self.store.lock()
 
         with self.assertRaisesRegex(RuntimeError, "locked"):
             self.store.statuses()
+
+    def test_migrates_legacy_shared_credentials_to_discovered_clients(self):
+        legacy_salt = secrets.token_bytes(16)
+        legacy_key = self.store._derive_key(MASTER_PASSPHRASE, legacy_salt)
+        self.store._write_encrypted_state(
+            legacy_key,
+            legacy_salt,
+            {
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+                "statuses": {
+                    "esp32-one": {
+                        "data": {"client": {"clientId": "esp32-one"}}
+                    }
+                },
+            },
+        )
+
+        self.store.unlock(MASTER_PASSPHRASE)
+        self.store.ensure_clients(["esp32-one", "esp32-two"])
+
+        self.assertEqual(
+            self.store.client_credentials("esp32-one"),
+            ("HomeNodes", API_PASSWORD),
+        )
+        self.assertEqual(
+            self.store.client_credentials("esp32-two"),
+            ("HomeNodes", API_PASSWORD),
+        )
+        self.assertEqual(
+            self.store.statuses()["esp32-one"]["data"],
+            {"client": {"clientId": "esp32-one"}},
+        )
+        self.store.lock()
+        self.store.unlock(MASTER_PASSPHRASE)
+        self.assertEqual(
+            self.store.client_credentials("esp32-two"),
+            ("HomeNodes", API_PASSWORD),
+        )
+
+    def test_legacy_credentials_remain_available_until_a_client_is_discovered(self):
+        legacy_salt = secrets.token_bytes(16)
+        legacy_key = self.store._derive_key(MASTER_PASSPHRASE, legacy_salt)
+        self.store._write_encrypted_state(
+            legacy_key,
+            legacy_salt,
+            {
+                "apiUser": "HomeNodes",
+                "apiPassword": API_PASSWORD,
+                "statuses": {},
+            },
+        )
+
+        self.store.unlock(MASTER_PASSPHRASE)
+        self.store.ensure_clients([])
+        self.assertTrue(self.store.is_unlocked)
+
+        self.store.ensure_clients(["esp32-one"])
+        self.assertEqual(
+            self.store.client_credentials("esp32-one"),
+            ("HomeNodes", API_PASSWORD),
+        )
 
 
 if __name__ == "__main__":

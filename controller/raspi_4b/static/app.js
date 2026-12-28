@@ -2,7 +2,9 @@ const securityPanel = document.getElementById("security-panel");
 const discoveryMessage = document.getElementById("discovery-message");
 const clientList = document.getElementById("client-list");
 const refreshButton = document.getElementById("refresh-clients");
+const clientCards = new Map();
 let refreshTimer = null;
+let emptyClientMessage = null;
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -70,8 +72,6 @@ function createUnlockForm(security, initialize) {
 
   let setupToken;
   let confirmation;
-  let apiUser;
-  let apiPassword;
   if (initialize) {
     setupToken = addField(
       form,
@@ -88,20 +88,6 @@ function createUnlockForm(security, initialize) {
       "new-password",
     );
     confirmation.minLength = security.minimumPassphraseLength;
-    apiUser = addField(
-      form,
-      "Gemeinsamer API-Benutzer für alle Clients",
-      "apiUser",
-      "text",
-      "off",
-    );
-    apiPassword = addField(
-      form,
-      "Gemeinsames API-Passwort für alle Clients",
-      "apiPassword",
-      "password",
-      "off",
-    );
   }
 
   const submit = createElement(
@@ -126,71 +112,16 @@ function createUnlockForm(security, initialize) {
     if (initialize) {
       payload.setupToken = setupToken.value;
       payload.confirmMasterPassphrase = confirmation.value;
-      payload.apiUser = apiUser.value;
-      payload.apiPassword = apiPassword.value;
     }
     try {
       const result = await postJson("/api/v1/security/unlock", payload);
       if (setupToken) setupToken.value = "";
       passphrase.value = "";
       if (confirmation) confirmation.value = "";
-      if (apiUser) apiUser.value = "";
-      if (apiPassword) apiPassword.value = "";
       feedback.textContent = result.message;
       await refreshDashboard();
     } catch (error) {
       feedback.textContent = `Entsperren fehlgeschlagen: ${error.message}`;
-      feedback.classList.add("is-error");
-    } finally {
-      submit.disabled = false;
-    }
-  });
-  return form;
-}
-
-function createCredentialsForm() {
-  const form = createElement("form", "security-form credentials-form");
-  form.append(
-    createElement("h3", "", "Gemeinsame API-Zugangsdaten ändern"),
-    createElement(
-      "p",
-      "form-hint",
-      "Die gespeicherten Werte werden nicht angezeigt. Beide Felder müssen neu ausgefüllt werden.",
-    ),
-  );
-  const apiUser = addField(
-    form,
-    "API-Benutzer",
-    "apiUser",
-    "text",
-    "off",
-  );
-  const apiPassword = addField(
-    form,
-    "API-Passwort",
-    "apiPassword",
-    "password",
-    "off",
-  );
-  const submit = createElement("button", "secondary-button", "Zugangsdaten speichern");
-  submit.type = "submit";
-  form.append(submit);
-  const feedback = addFormFeedback(form);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    submit.disabled = true;
-    feedback.textContent = "Verschlüsselt speichern …";
-    feedback.classList.remove("is-error");
-    try {
-      const result = await postJson("/api/v1/security/credentials", {
-        apiUser: apiUser.value,
-        apiPassword: apiPassword.value,
-      });
-      apiUser.value = "";
-      apiPassword.value = "";
-      feedback.textContent = result.message;
-    } catch (error) {
-      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
       feedback.classList.add("is-error");
     } finally {
       submit.disabled = false;
@@ -218,7 +149,7 @@ function renderSecurity(security) {
       createElement(
         "p",
         "form-hint",
-        `Ersteinrichtung: Lege eine Master-Passphrase mit mindestens ${security.minimumPassphraseLength} Zeichen sowie die gemeinsamen API-Zugangsdaten fest. Die Passphrase wird nicht gespeichert.`,
+        `Ersteinrichtung: Lege eine Master-Passphrase mit mindestens ${security.minimumPassphraseLength} Zeichen fest. Die Passphrase wird nicht gespeichert.`,
       ),
       createUnlockForm(security, true),
     );
@@ -239,7 +170,7 @@ function renderSecurity(security) {
   const description = createElement(
     "p",
     "form-hint",
-    "Der Schlüssel liegt nur im Speicher dieses Prozesses. Statusantworten werden ebenfalls verschlüsselt gespeichert.",
+    "Der Schlüssel liegt nur im Speicher dieses Prozesses. Client-Zugangsdaten und Statusantworten werden verschlüsselt gespeichert.",
   );
   const actions = createElement("div", "security-actions");
   const lockButton = createElement("button", "secondary-button", "Controller sperren");
@@ -257,7 +188,7 @@ function renderSecurity(security) {
     }
   });
   actions.append(lockButton);
-  securityPanel.append(description, actions, createCredentialsForm());
+  securityPanel.append(description, actions);
 }
 
 function updateRefreshTimer(unlocked) {
@@ -308,7 +239,7 @@ function createCertificateForm(client) {
         throw new Error(result.error || `HTTP ${response.status}`);
       }
       feedback.textContent = result.message;
-      await refreshDashboard();
+      await refreshClient(client.id);
     } catch (error) {
       feedback.textContent = `Upload fehlgeschlagen: ${error.message}`;
       feedback.classList.add("is-error");
@@ -319,77 +250,277 @@ function createCertificateForm(client) {
   return form;
 }
 
+function createSettingsForm(client) {
+  const form = createElement("form", "security-form client-settings-form");
+  form.append(
+    createElement("h4", "", "API-Zugangsdaten und Aktualisierung"),
+    createElement(
+      "p",
+      "form-hint",
+      "Die Werte werden nicht angezeigt. Das Speichern ändert nur die Zugangsdaten im Controller, nicht das Passwort auf dem ESP32.",
+    ),
+  );
+  const apiUser = addField(form, "API-Benutzer", "apiUser", "text", "off");
+  const apiPassword = addField(
+    form,
+    "API-Passwort",
+    "apiPassword",
+    "password",
+    "new-password",
+  );
+  const refreshInterval = addField(
+    form,
+    "Aktualisierungsintervall (Sekunden)",
+    "refreshIntervalSeconds",
+    "number",
+    "off",
+  );
+  refreshInterval.min = 15;
+  refreshInterval.max = 3600;
+  refreshInterval.step = 1;
+  refreshInterval.value = client.refreshIntervalSeconds || 60;
+
+  const submit = createElement("button", "secondary-button", "Einstellungen speichern");
+  submit.type = "submit";
+  form.append(submit);
+  const feedback = addFormFeedback(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    feedback.textContent = "Verschlüsselt speichern …";
+    feedback.classList.remove("is-error");
+    try {
+      const result = await postJson(
+        `/api/v1/clients/${encodeURIComponent(client.id)}/settings`,
+        {
+          apiUser: apiUser.value,
+          apiPassword: apiPassword.value,
+          refreshIntervalSeconds: Number(refreshInterval.value),
+        },
+      );
+      apiUser.value = "";
+      apiPassword.value = "";
+      feedback.textContent = result.message;
+      await refreshClient(client.id);
+      configureClientTimer(client.id, Number(refreshInterval.value), true);
+    } catch (error) {
+      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
+function renderStatus(container, client) {
+  container.replaceChildren();
+  if (!client.credentialConfigured) {
+    container.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Für diesen Client sind noch keine API-Zugangsdaten hinterlegt.",
+      ),
+    );
+    return;
+  }
+  const status = client.status;
+  if (status && status.data) {
+    const response = createElement("pre", "status-response");
+    response.textContent = JSON.stringify(status.data, null, 2);
+    container.append(
+      response,
+      createElement(
+        "p",
+        "status-time",
+        status.lastSuccessAt
+          ? `Letzte erfolgreiche Abfrage: ${status.lastSuccessAt}`
+          : "",
+      ),
+    );
+  } else {
+    container.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Warte auf die erste Statusantwort …",
+      ),
+    );
+  }
+  if (status && status.lastError) {
+    container.append(
+      createElement(
+        "p",
+        "is-error status-error",
+        `Letzter Fehler (${status.lastAttemptAt || "unbekannt"}): ${status.lastError}`,
+      ),
+    );
+  }
+}
+
 function createClientCard(client, unlocked) {
   const card = createElement("article", "client-card");
   const heading = createElement("div", "client-heading");
   const identity = createElement("div", "client-identity");
-  identity.append(
-    createElement("h3", "", client.hostname),
-    createElement(
-      "p",
-      "client-address",
-      (client.addresses || []).join(", ") || "IP-Adresse unbekannt",
-    ),
-  );
-  const status = createElement(
-    "span",
-    client.certificateUploaded
-      ? "client-status status-configured"
-      : "client-status",
-    client.certificateUploaded ? "Zertifikat hinterlegt" : "Zertifikat fehlt",
-  );
-  heading.append(identity, status);
-  card.append(heading);
-  card.append(
-    createElement("p", "service-details", `HTTPS-Dienst · Port ${client.port}`),
-  );
+  const title = createElement("h2", "", client.hostname);
+  const address = createElement("p", "client-address");
+  identity.append(title, address);
+  const badge = createElement("span", "client-status");
+  heading.append(identity, badge);
+  const details = createElement("p", "service-details");
+  const statusContainer = createElement("div", "client-status-content");
+  const controls = createElement("div", "client-controls");
+  card.append(heading, details, statusContainer, controls);
+  const entry = {
+    element: card,
+    title,
+    address,
+    badge,
+    details,
+    statusContainer,
+    controls,
+    unlocked: null,
+    timer: null,
+    timerInterval: null,
+  };
+  clientCards.set(client.id, entry);
+  updateClientCard(client, unlocked);
+  return entry;
+}
 
-  if (unlocked) {
-    if (client.certificateUploaded) {
-      const statusResult = client.status;
-      if (statusResult && statusResult.data) {
-        const response = createElement("pre", "status-response");
-        response.textContent = JSON.stringify(statusResult.data, null, 2);
-        card.append(response);
-        card.append(
-          createElement(
-            "p",
-            "status-time",
-            statusResult.lastSuccessAt
-              ? `Letzte erfolgreiche Abfrage: ${statusResult.lastSuccessAt}`
-              : "",
-          ),
-        );
-      } else {
-        card.append(
-          createElement(
-            "p",
-            "client-list-message",
-            "Warte auf die erste Statusantwort …",
-          ),
-        );
-      }
-      if (statusResult && statusResult.lastError) {
-        card.append(
-          createElement(
-            "p",
-            "is-error status-error",
-            `Letzter Fehler (${statusResult.lastAttemptAt || "unbekannt"}): ${statusResult.lastError}`,
-          ),
-        );
-      }
+function updateClientCard(client, unlocked, updateStatus = true) {
+  let entry = clientCards.get(client.id);
+  if (!entry) {
+    entry = createClientCard(client, unlocked);
+  }
+  const accessChanged = entry.unlocked !== unlocked;
+  entry.title.textContent = client.hostname;
+  entry.address.textContent =
+    (client.addresses || []).join(", ") || "IP-Adresse unbekannt";
+  entry.badge.textContent = client.certificateUploaded
+    ? "Zertifikat hinterlegt"
+    : "Zertifikat fehlt";
+  entry.badge.className = client.certificateUploaded
+    ? "client-status status-configured"
+    : "client-status";
+  entry.details.textContent = `HTTPS-Dienst · Port ${client.port}`;
+  if (accessChanged || updateStatus) {
+    if (unlocked) {
+      renderStatus(entry.statusContainer, client);
+    } else {
+      entry.statusContainer.replaceChildren(
+        createElement(
+          "p",
+          "form-hint",
+          "Controller entsperren, um Statusabfragen zu starten und Zertifikate zu verwalten.",
+        ),
+      );
     }
-    card.append(createCertificateForm(client));
+  }
+  if (accessChanged) {
+    entry.controls.replaceChildren();
+    if (unlocked) {
+      entry.controls.append(createSettingsForm(client));
+      entry.controls.append(createCertificateForm(client));
+    }
+    entry.unlocked = unlocked;
+  }
+  if (unlocked) {
+    configureClientTimer(
+      client.id,
+      client.credentialConfigured
+        ? client.refreshIntervalSeconds || 60
+        : 0,
+    );
   } else {
-    card.append(
+    configureClientTimer(client.id, 0);
+  }
+}
+
+function configureClientTimer(clientId, intervalSeconds, force = false) {
+  const entry = clientCards.get(clientId);
+  if (!entry) return;
+  if (!intervalSeconds) {
+    if (entry.timer !== null) {
+      window.clearInterval(entry.timer);
+      entry.timer = null;
+      entry.timerInterval = null;
+    }
+    return;
+  }
+  if (!force && entry.timerInterval === intervalSeconds) return;
+  if (entry.timer !== null) {
+    window.clearInterval(entry.timer);
+  }
+  entry.timerInterval = intervalSeconds;
+  entry.timer = window.setInterval(
+    () => refreshClient(clientId),
+    intervalSeconds * 1000,
+  );
+}
+
+async function refreshClient(clientId) {
+  const entry = clientCards.get(clientId);
+  if (!entry || !entry.unlocked) return;
+  try {
+    const response = await fetch(
+      `/api/v1/clients/${encodeURIComponent(clientId)}`,
+      { cache: "no-store" },
+    );
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || `HTTP ${response.status}`);
+    }
+    updateClientCard(result.client, result.unlocked);
+  } catch (error) {
+    entry.statusContainer.append(
       createElement(
         "p",
-        "form-hint",
-        "Controller entsperren, um Statusabfragen zu starten und Zertifikate zu verwalten.",
+        "is-error status-error",
+        `Client konnte nicht aktualisiert werden: ${error.message}`,
       ),
     );
   }
-  return card;
+}
+
+function syncClientList(clients, unlocked) {
+  const currentIds = new Set(
+    clients.map((client) => client.id).filter((id) => typeof id === "string"),
+  );
+  for (const [clientId, entry] of clientCards) {
+    if (!currentIds.has(clientId)) {
+      configureClientTimer(clientId, 0);
+      entry.element.remove();
+      clientCards.delete(clientId);
+    }
+  }
+  if (clients.length === 0) {
+    if (emptyClientMessage === null) {
+      emptyClientMessage = createElement(
+        "p",
+        "client-list-message",
+        "Noch keine HTTPS-Clients per mDNS gefunden. Geräte müssen im selben lokalen Netz sein und ihren HTTPS-Dienst per mDNS ankündigen.",
+      );
+      clientList.append(emptyClientMessage);
+    }
+    return;
+  }
+  if (emptyClientMessage !== null) {
+    emptyClientMessage.remove();
+    emptyClientMessage = null;
+  }
+  for (const client of clients) {
+    let entry = clientCards.get(client.id);
+    if (entry) {
+      updateClientCard(client, unlocked, false);
+    } else {
+      entry = createClientCard(client, unlocked);
+    }
+    if (!entry.element.isConnected) {
+      clientList.append(entry.element);
+    }
+  }
 }
 
 async function refreshDashboard() {
@@ -413,28 +544,10 @@ async function refreshDashboard() {
     discoveryMessage.textContent = clients.discoveryError
       ? `mDNS-Erkennung fehlgeschlagen: ${clients.discoveryError}`
       : "";
-    clientList.replaceChildren();
-    if (clients.clients.length === 0) {
-      clientList.append(
-        createElement(
-          "p",
-          "client-list-message",
-          "Noch keine HTTPS-Clients per mDNS gefunden. Geräte müssen im selben lokalen Netz sein und ihren HTTPS-Dienst per mDNS ankündigen.",
-        ),
-      );
-      return;
-    }
-    for (const client of clients.clients) {
-      clientList.append(createClientCard(client, security.unlocked));
-    }
+    syncClientList(clients.clients, security.unlocked);
   } catch (error) {
-    clientList.replaceChildren(
-      createElement(
-        "p",
-        "client-list-message is-error",
-        `Dashboard konnte nicht geladen werden: ${error.message}`,
-      ),
-    );
+    discoveryMessage.hidden = false;
+    discoveryMessage.textContent = `Dashboard konnte nicht geladen werden: ${error.message}`;
   } finally {
     refreshButton.disabled = false;
   }

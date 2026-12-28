@@ -1,5 +1,6 @@
 import ssl
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,7 @@ from credential_store import InvalidPassphrase
 
 
 CLIENT_ID = "homenodes-ir-relay-env-01"
+SECOND_CLIENT_ID = "homenodes-water-heater-01"
 MASTER_PASSPHRASE = "correct horse battery staple"
 API_PASSWORD = "esp32-shared-api-password"
 CERTIFICATE_PEM = (
@@ -23,8 +25,8 @@ STATUS_RESPONSE = {
 
 
 class FakeDiscovery:
-    def snapshot(self):
-        return {
+    def __init__(self):
+        self.clients = {
             CLIENT_ID: {
                 "id": CLIENT_ID,
                 "hostname": f"{CLIENT_ID}.local",
@@ -32,6 +34,9 @@ class FakeDiscovery:
                 "addresses": ["192.168.1.12"],
             }
         }
+
+    def snapshot(self):
+        return dict(self.clients)
 
 
 class ClientDashboardTests(unittest.TestCase):
@@ -55,7 +60,6 @@ class ClientDashboardTests(unittest.TestCase):
             discovery=FakeDiscovery(),
             certificate_directory=self.certificate_directory,
             state_file=self.state_file,
-            poll_interval_seconds=3600,
             status_reader=self.read_status,
         )
 
@@ -97,8 +101,6 @@ class ClientDashboardTests(unittest.TestCase):
                 "setupToken": self.app.extensions["setup_token"],
                 "masterPassphrase": MASTER_PASSPHRASE,
                 "confirmMasterPassphrase": MASTER_PASSPHRASE,
-                "apiUser": "HomeNodes",
-                "apiPassword": API_PASSWORD,
             },
         )
 
@@ -124,6 +126,7 @@ class ClientDashboardTests(unittest.TestCase):
 
     def test_initialization_encrypts_secrets_and_starts_status_service(self):
         response = self.initialize()
+        time.sleep(0.05)
         encrypted_data = self.state_file.read_bytes()
 
         self.assertEqual(response.status_code, 200)
@@ -192,6 +195,14 @@ class ClientDashboardTests(unittest.TestCase):
         (self.certificate_directory / f"{CLIENT_ID}.pem").write_bytes(
             CERTIFICATE_PEM
         )
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": API_PASSWORD,
+                "refreshIntervalSeconds": 90,
+            },
+        )
 
         self.app.extensions["status_service"].poll_once()
 
@@ -205,11 +216,60 @@ class ClientDashboardTests(unittest.TestCase):
             self.status_requests[0][0:4],
             (CLIENT_ID, f"{CLIENT_ID}.local", 443, ["192.168.1.12"]),
         )
-        self.assertEqual(self.status_requests[0][5:], ("HomeNodes", API_PASSWORD))
+        self.assertEqual(
+            self.status_requests[0][5:],
+            ("KitchenClient", API_PASSWORD),
+        )
         self.assertEqual(status["data"], STATUS_RESPONSE)
         self.assertIsNotNone(status["lastSuccessAt"])
         self.assertNotIn(API_PASSWORD.encode(), encrypted_data)
         self.assertNotIn(b'"temperatureC":21.5', encrypted_data)
+
+    def test_poller_uses_independent_credentials_for_each_client(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        discovery = self.app.extensions["mdns_discovery"]
+        discovery.clients[SECOND_CLIENT_ID] = {
+            "id": SECOND_CLIENT_ID,
+            "hostname": f"{SECOND_CLIENT_ID}.local",
+            "port": 443,
+            "addresses": ["192.168.1.13"],
+        }
+        self.certificate_directory.mkdir(parents=True)
+        for client_id in (CLIENT_ID, SECOND_CLIENT_ID):
+            (self.certificate_directory / f"{client_id}.pem").write_bytes(
+                CERTIFICATE_PEM
+            )
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenUser",
+                "apiPassword": "kitchen-password",
+                "refreshIntervalSeconds": 15,
+            },
+        )
+        self.post_json(
+            f"/api/v1/clients/{SECOND_CLIENT_ID}/settings",
+            {
+                "apiUser": "BoilerUser",
+                "apiPassword": "boiler-password",
+                "refreshIntervalSeconds": 120,
+            },
+        )
+
+        self.app.extensions["status_service"].poll_once()
+
+        credentials_by_client = {
+            request[0]: request[5:]
+            for request in self.status_requests
+        }
+        self.assertEqual(
+            credentials_by_client[CLIENT_ID],
+            ("KitchenUser", "kitchen-password"),
+        )
+        self.assertEqual(
+            credentials_by_client[SECOND_CLIENT_ID],
+            ("BoilerUser", "boiler-password"),
+        )
 
     def test_status_data_is_not_returned_to_locked_sessions(self):
         self.assertEqual(self.initialize().status_code, 200)
@@ -224,18 +284,64 @@ class ClientDashboardTests(unittest.TestCase):
         self.assertIsNone(response.get_json()["clients"][0]["status"])
         self.assertFalse(response.get_json()["unlocked"])
 
-    def test_updates_shared_credentials_without_returning_them(self):
+    def test_updates_client_credentials_and_interval_without_returning_secrets(self):
         self.assertEqual(self.initialize().status_code, 200)
 
         response = self.post_json(
-            "/api/v1/security/credentials",
-            {"apiUser": "NewUser", "apiPassword": "new-shared-password"},
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": "new-client-password",
+                "refreshIntervalSeconds": 3600,
+            },
         )
-        credentials = self.app.extensions["credential_store"].credentials()
+        store = self.app.extensions["credential_store"]
+        credentials = store.client_credentials(CLIENT_ID)
+        settings = store.client_settings(CLIENT_ID)
 
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("apiPassword", response.get_json())
-        self.assertEqual(credentials, ("NewUser", "new-shared-password"))
+        self.assertEqual(credentials, ("KitchenClient", "new-client-password"))
+        self.assertEqual(settings["refreshIntervalSeconds"], 3600)
+        self.assertTrue(settings["credentialConfigured"])
+
+    def test_rejects_out_of_range_client_refresh_interval(self):
+        self.assertEqual(self.initialize().status_code, 200)
+
+        response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": "new-client-password",
+                "refreshIntervalSeconds": 14,
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_client_detail_returns_settings_metadata_but_never_credentials(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": "new-client-password",
+                "refreshIntervalSeconds": 120,
+            },
+        )
+
+        response = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        )
+        result = response.get_json()["client"]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(result["credentialConfigured"])
+        self.assertEqual(result["refreshIntervalSeconds"], 120)
+        self.assertNotIn("apiUser", result)
+        self.assertNotIn("apiPassword", result)
+        self.assertNotIn(b"new-client-password", response.data)
 
     def test_lock_stops_polling_and_invalidates_session(self):
         self.assertEqual(self.initialize().status_code, 200)
@@ -264,8 +370,6 @@ class ClientDashboardTests(unittest.TestCase):
                 "setupToken": self.app.extensions["setup_token"],
                 "masterPassphrase": MASTER_PASSPHRASE,
                 "confirmMasterPassphrase": MASTER_PASSPHRASE,
-                "apiUser": "HomeNodes",
-                "apiPassword": API_PASSWORD,
             },
             origin="https://attacker.example",
         )
@@ -275,8 +379,6 @@ class ClientDashboardTests(unittest.TestCase):
                 "setupToken": self.app.extensions["setup_token"],
                 "masterPassphrase": MASTER_PASSPHRASE,
                 "confirmMasterPassphrase": MASTER_PASSPHRASE,
-                "apiUser": "HomeNodes",
-                "apiPassword": API_PASSWORD,
             },
             headers={"Origin": "http://localhost"},
             base_url="https://localhost",
@@ -294,8 +396,6 @@ class ClientDashboardTests(unittest.TestCase):
                 "setupToken": "incorrect-token",
                 "masterPassphrase": MASTER_PASSPHRASE,
                 "confirmMasterPassphrase": MASTER_PASSPHRASE,
-                "apiUser": "HomeNodes",
-                "apiPassword": API_PASSWORD,
             },
         )
 
