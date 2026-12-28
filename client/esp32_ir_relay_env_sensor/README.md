@@ -78,6 +78,23 @@ with the API credentials when prompted.
 The API uses Basic Authentication over HTTPS:
 
 - `GET /api/v1/status` — device, clock, PIR, DHT20, mode, schedule and relay.
+  Each sensor reports its measurements in a `values` array. The PIR value uses
+  type `bool`; DHT20 measurements use type `float`. Values are strings for a
+  consistent display format, and are `null` while the DHT20 reading is stale.
+  For example:
+
+  ```json
+  {
+    "id": "ir-relay-env-climate",
+    "name": "Temperatur und Luftfeuchtigkeit",
+    "type": "DHT20",
+    "status": "on",
+    "values": [
+      {"name": "Luftfeuchtigkeit", "type": "float", "value": "63.88006"},
+      {"name": "Temperatur (°C)", "type": "float", "value": "21.90208"}
+    ]
+  }
+  ```
 - `POST /api/v1/light` — `{"mode":"off"}`, `{"mode":"on"}`,
   `{"mode":"auto"}` or `{"mode":"timed","durationMinutes":15}`.
 - `POST /api/v1/settings` — `{"autoStartHour":6,"autoEndHour":22}` or

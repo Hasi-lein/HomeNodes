@@ -262,6 +262,22 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       }
     }
 
+    function addSensorGroup(parent, sensor) {
+      const section = document.createElement("section");
+      section.className = "details-card";
+      const heading = document.createElement("h3");
+      heading.textContent = sensor.name || sensor.id || "Sensor";
+      const list = document.createElement("dl");
+      list.className = "values";
+      addValue(list, "Typ", sensor.type);
+      addValue(list, "Status", sensor.status);
+      for (const value of sensor.values || []) {
+        addValue(list, value.name || "Messwert", value.value);
+      }
+      section.append(heading, list);
+      parent.append(section);
+    }
+
     function renderStatus(status) {
       details.replaceChildren();
       const client = status.client || {};
@@ -271,7 +287,7 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       addGroup(details, "Licht", light, ["automaticWindow"]);
       addGroup(details, "Automatisches Zeitfenster", light.automaticWindow, []);
       for (const sensor of status.sensors || []) {
-        addGroup(details, sensor.name || sensor.id || "Sensor", sensor, []);
+        addSensorGroup(details, sensor);
       }
       for (const actuator of status.actuators || []) {
         addGroup(details, actuator.name || actuator.id || "Aktor", actuator, []);
@@ -822,18 +838,30 @@ void fillStatusResponse(JsonDocument& response) {
   pir["name"] = "PIR-Bewegungsmelder";
   pir["type"] = "PIR";
   pir["status"] = snapshot.pirMotionDetected ? "on" : "off";
-  pir["motionDetected"] = snapshot.pirMotionDetected;
+  JsonArray pirValues = pir["values"].to<JsonArray>();
+  JsonObject pirMotion = pirValues.add<JsonObject>();
+  pirMotion["name"] = "Bewegung erkannt";
+  pirMotion["type"] = "bool";
+  pirMotion["value"] = snapshot.pirMotionDetected ? "true" : "false";
+
   JsonObject climate = sensors.add<JsonObject>();
   climate["id"] = "ir-relay-env-climate";
   climate["name"] = "Temperatur und Luftfeuchtigkeit";
   climate["type"] = "DHT20";
   climate["status"] = sensorFresh ? "on" : "off";
+  JsonArray climateValues = climate["values"].to<JsonArray>();
+  JsonObject humidity = climateValues.add<JsonObject>();
+  humidity["name"] = "Luftfeuchtigkeit";
+  humidity["type"] = "float";
+  JsonObject temperature = climateValues.add<JsonObject>();
+  temperature["name"] = "Temperatur (°C)";
+  temperature["type"] = "float";
   if (sensorFresh) {
-    climate["temperatureC"] = snapshot.temperatureC;
-    climate["relativeHumidityPercent"] = snapshot.relativeHumidityPercent;
+    humidity["value"] = String(snapshot.relativeHumidityPercent, 5);
+    temperature["value"] = String(snapshot.temperatureC, 5);
   } else {
-    climate["temperatureC"] = nullptr;
-    climate["relativeHumidityPercent"] = nullptr;
+    humidity["value"] = nullptr;
+    temperature["value"] = nullptr;
   }
 
   JsonArray actuators = response["actuators"].to<JsonArray>();
