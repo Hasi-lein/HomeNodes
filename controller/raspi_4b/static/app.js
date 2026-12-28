@@ -14,6 +14,7 @@ const closeValueSettingsButton = document.getElementById("close-value-settings")
 const clientCards = new Map();
 let refreshTimer = null;
 let emptyClientMessage = null;
+let lastDashboardUnlocked = null;
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -266,7 +267,7 @@ function createSettingsForm(client) {
     createElement(
       "p",
       "form-hint",
-      "Die Werte werden nicht angezeigt. Das Speichern ändert nur die Zugangsdaten im Controller, nicht das Passwort auf dem ESP32.",
+      "API-Benutzer und Passwort nur ausfüllen, wenn sie geändert werden sollen; beide Felder leer lassen, um nur das Intervall zu speichern. Das Passwort auf dem ESP32 wird nicht geändert.",
     ),
   );
   const apiUser = addField(form, "API-Benutzer", "apiUser", "text", "off");
@@ -277,6 +278,10 @@ function createSettingsForm(client) {
     "password",
     "new-password",
   );
+  apiUser.required = false;
+  apiPassword.required = false;
+  apiUser.placeholder = "Leer lassen, um beizubehalten";
+  apiPassword.placeholder = "Leer lassen, um beizubehalten";
   const refreshInterval = addField(
     form,
     "Aktualisierungsintervall (Sekunden)",
@@ -311,7 +316,6 @@ function createSettingsForm(client) {
       apiPassword.value = "";
       feedback.textContent = result.message;
       await refreshClient(client.id);
-      configureClientTimer(client.id, Number(refreshInterval.value), true);
     } catch (error) {
       feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
       feedback.classList.add("is-error");
@@ -755,7 +759,7 @@ async function refreshClient(clientId) {
   }
 }
 
-function syncClientList(clients, unlocked) {
+function syncClientList(clients, unlocked, refreshStatuses = false) {
   const currentIds = new Set(
     clients.map((client) => client.id).filter((id) => typeof id === "string"),
   );
@@ -783,6 +787,7 @@ function syncClientList(clients, unlocked) {
   }
   for (const client of clients) {
     let entry = clientCards.get(client.id);
+    const isNew = !entry;
     if (entry) {
       updateClientCard(client, unlocked, false);
     } else {
@@ -790,9 +795,9 @@ function syncClientList(clients, unlocked) {
     }
     if (!entry.element.isConnected) {
       clientList.append(entry.element);
-      if (unlocked) {
-        refreshClient(client.id);
-      }
+    }
+    if (unlocked && (isNew || refreshStatuses)) {
+      refreshClient(client.id);
     }
   }
 }
@@ -1019,7 +1024,10 @@ async function refreshDashboard() {
     discoveryMessage.textContent = clients.discoveryError
       ? `mDNS-Erkennung fehlgeschlagen: ${clients.discoveryError}`
       : "";
-    syncClientList(clients.clients, security.unlocked);
+    const refreshStatuses =
+      security.unlocked && lastDashboardUnlocked !== true;
+    syncClientList(clients.clients, security.unlocked, refreshStatuses);
+    lastDashboardUnlocked = security.unlocked;
   } catch (error) {
     discoveryMessage.hidden = false;
     discoveryMessage.textContent = `Dashboard konnte nicht geladen werden: ${error.message}`;

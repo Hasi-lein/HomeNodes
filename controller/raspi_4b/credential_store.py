@@ -230,16 +230,24 @@ class EncryptedStateStore:
     def update_client_settings(
         self,
         client_id: str,
-        api_user: str,
-        api_password: str,
+        api_user: str | None,
+        api_password: str | None,
         refresh_interval_seconds: int,
     ) -> None:
+        credentials_unchanged = (
+            api_user in (None, "") and api_password in (None, "")
+        )
         if (
-            not isinstance(api_user, str)
-            or not api_user.strip()
-            or ":" in api_user
-            or not isinstance(api_password, str)
-            or not api_password
+            (
+                not credentials_unchanged
+                and (
+                    not isinstance(api_user, str)
+                    or not api_user.strip()
+                    or ":" in api_user
+                    or not isinstance(api_password, str)
+                    or not api_password
+                )
+            )
             or isinstance(refresh_interval_seconds, bool)
             or not isinstance(refresh_interval_seconds, int)
             or not MIN_REFRESH_INTERVAL_SECONDS
@@ -256,11 +264,12 @@ class EncryptedStateStore:
                 key: dict(settings)
                 for key, settings in state.get("clients", {}).items()
             }
-            clients[client_id] = {
-                "apiUser": api_user,
-                "apiPassword": api_password,
-                "refreshIntervalSeconds": refresh_interval_seconds,
-            }
+            settings = clients.get(client_id, {})
+            if not credentials_unchanged:
+                settings["apiUser"] = api_user
+                settings["apiPassword"] = api_password
+            settings["refreshIntervalSeconds"] = refresh_interval_seconds
+            clients[client_id] = settings
             updated_state["clients"] = clients
             updated_state.pop("apiUser", None)
             updated_state.pop("apiPassword", None)

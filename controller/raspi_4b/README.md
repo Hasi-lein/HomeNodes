@@ -93,8 +93,9 @@ certificate**, and choose a polling interval from 15 seconds to 3600 seconds
 (60 seconds by default). Do not upload a private key. The file is stored
 locally at `certs/clients/<CLIENT_ID>.pem`, outside Git. Updating credentials
 here changes only the controller's stored credentials; it does not change the
-password on the ESP32. Sensor visibility and history settings in the dialog
-are limited to that same client.
+password on the ESP32. Leave both credential fields empty to update only the
+polling interval. Sensor visibility and history settings in the dialog are
+limited to that same client.
 
 Only clients with saved credentials and an uploaded certificate are polled.
 Each request is restricted to HTTPS `GET /api/v1/status` and uses that client's

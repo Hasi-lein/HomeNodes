@@ -256,24 +256,32 @@ def create_app(
         payload = _json_object()
         if payload is None:
             return jsonify({"error": "Content-Type must be application/json"}), 415
-        if set(payload) != {
+        allowed_fields = {
             "apiUser",
             "apiPassword",
             "refreshIntervalSeconds",
-        }:
+        }
+        if (
+            "refreshIntervalSeconds" not in payload
+            or not set(payload).issubset(allowed_fields)
+        ):
             return jsonify(
                 {
                     "error": (
-                        "Provide apiUser, apiPassword, and "
-                        "refreshIntervalSeconds"
+                        "Provide refreshIntervalSeconds and optionally both "
+                        "apiUser and apiPassword"
                     )
                 }
+            ), 400
+        if ("apiUser" in payload) != ("apiPassword" in payload):
+            return jsonify(
+                {"error": "Provide both apiUser and apiPassword together"}
             ), 400
         try:
             encrypted_state.update_client_settings(
                 client_id,
-                payload["apiUser"],
-                payload["apiPassword"],
+                payload.get("apiUser"),
+                payload.get("apiPassword"),
                 payload["refreshIntervalSeconds"],
             )
         except (OSError, TypeError, ValueError) as error:
@@ -286,7 +294,11 @@ def create_app(
         return jsonify(
             {
                 "message": (
-                    "Client-Zugangsdaten und Aktualisierungsintervall "
+                    "Aktualisierungsintervall gespeichert; API-Zugangsdaten "
+                    "unverändert."
+                    if payload.get("apiUser") in (None, "")
+                    and payload.get("apiPassword") in (None, "")
+                    else "Client-Zugangsdaten und Aktualisierungsintervall "
                     "verschlüsselt gespeichert."
                 )
             }

@@ -224,6 +224,52 @@ class ClientDashboardTests(unittest.TestCase):
         restarted_app.extensions["status_service"].stop()
         restarted_app.extensions["credential_store"].lock()
 
+    def test_saved_visibility_is_applied_after_restart_and_unlock(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        store = self.app.extensions["credential_store"]
+        response = self.post_json(
+            "/api/v1/value-settings",
+            {
+                "clientId": CLIENT_ID,
+                "sensorId": "ir-relay-env-climate",
+                "sensorName": "Temperatur und Luftfeuchtigkeit",
+                "valueName": "Temperatur (°C)",
+                "valueType": "float",
+                "visibility": "off",
+                "maxEntries": 100,
+                "widthPercent": 50,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        store.record_status(
+            CLIENT_ID,
+            STATUS_RESPONSE,
+            None,
+            "2026-12-28T19:00:00+00:00",
+        )
+
+        self.app.extensions["status_service"].stop()
+        store.lock()
+        restarted_app = self.make_app()
+        self.app = restarted_app
+        self.client = restarted_app.test_client()
+        unlock = self.post_json(
+            "/api/v1/security/unlock",
+            {"masterPassphrase": MASTER_PASSPHRASE},
+        )
+        self.assertEqual(unlock.status_code, 200)
+
+        detail = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        temperature = next(
+            value
+            for value in detail["sensorValues"]
+            if value["valueName"] == "Temperatur (°C)"
+        )
+        self.assertEqual(temperature["visibility"], "off")
+
     def test_status_polling_requires_uploaded_certificate_and_encrypts_response(self):
         self.assertEqual(self.initialize().status_code, 200)
         self.certificate_directory.mkdir(parents=True)
@@ -339,6 +385,51 @@ class ClientDashboardTests(unittest.TestCase):
         self.assertEqual(credentials, ("KitchenClient", "new-client-password"))
         self.assertEqual(settings["refreshIntervalSeconds"], 3600)
         self.assertTrue(settings["credentialConfigured"])
+
+    def test_interval_can_be_saved_without_changing_client_credentials(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        store = self.app.extensions["credential_store"]
+        interval_only = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "",
+                "apiPassword": "",
+                "refreshIntervalSeconds": 90,
+            },
+        )
+        self.assertEqual(interval_only.status_code, 200)
+        self.assertIsNone(store.client_credentials(CLIENT_ID))
+        self.assertEqual(
+            store.client_settings(CLIENT_ID)["refreshIntervalSeconds"],
+            90,
+        )
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": "existing-password",
+                "refreshIntervalSeconds": 60,
+            },
+        )
+
+        response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "",
+                "apiPassword": "",
+                "refreshIntervalSeconds": 180,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            store.client_credentials(CLIENT_ID),
+            ("KitchenClient", "existing-password"),
+        )
+        self.assertEqual(
+            store.client_settings(CLIENT_ID)["refreshIntervalSeconds"],
+            180,
+        )
 
     def test_rejects_out_of_range_client_refresh_interval(self):
         self.assertEqual(self.initialize().status_code, 200)
