@@ -29,7 +29,7 @@
         <h2>Clients</h2>
         <div class="client-list-actions">
           <button id="value-settings-button" class="secondary-button" type="button" hidden>
-            ⚙ Werte
+            ⚙ Einstellungen
           </button>
           <button id="refresh-clients" class="secondary-button" type="button">
             Aktualisieren
@@ -43,8 +43,8 @@
     <dialog id="value-settings-dialog" class="value-settings-dialog" aria-labelledby="value-settings-title">
       <div class="value-settings-header">
         <div>
-          <p class="eyebrow">HOME NODES · MESSWERTE</p>
-          <h2 id="value-settings-title">Anzeige und Logging</h2>
+          <p class="eyebrow">HOMENODES · CONTROLLER</p>
+          <h2 id="value-settings-title">Einstellungen</h2>
         </div>
         <button id="close-value-settings" class="secondary-button" type="button">
           Schließen
@@ -52,9 +52,20 @@
       </div>
       <p class="form-hint">
         „Ein“ zeigt nur den aktuellen Wert. „Ein/Graph“ speichert Messpunkte und zeigt den Verlauf.
-        „Aus“ blendet den Wert aus und pausiert das Logging. „Löschen“ entfernt die Historie und stellt auf Aus.
+        „Tabelle“ zeigt Messwerte und Zeitpunkte in einer scrollbaren Liste. „Aus“ blendet den Wert aus und pausiert das Logging.
+        „Löschen“ entfernt die Historie und stellt auf Aus.
       </p>
       <p id="value-settings-feedback" class="form-feedback" aria-live="polite"></p>
+      <section class="value-settings-group client-settings-section">
+        <h3>API-Zugangsdaten und Aktualisierung</h3>
+        <p class="value-settings-group-title">
+          Zugangsdaten und Abrufintervall werden je Client gespeichert.
+        </p>
+        <div id="client-settings-list" class="client-settings-list">
+          <p class="client-list-message">Clients werden geladen …</p>
+        </div>
+      </section>
+      <h3 class="value-settings-section-title">Sensorwerte</h3>
       <div id="value-settings-list" class="value-settings-list">
         <p class="client-list-message">Messwerte werden geladen …</p>
       </div>

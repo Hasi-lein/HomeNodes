@@ -352,7 +352,7 @@ def create_app(
                                     sensor_id,
                                     value_name,
                                 )
-                                if include_history and mode == "graph"
+                                if include_history and mode in ("graph", "table")
                                 else []
                             ),
                         }
@@ -384,7 +384,7 @@ def create_app(
                             sensor_id,
                             value_name,
                         )
-                        if include_history and visibility == "graph"
+                        if include_history and visibility in ("graph", "table")
                         else []
                     ),
                 }

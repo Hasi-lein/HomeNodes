@@ -494,6 +494,26 @@ class ClientDashboardTests(unittest.TestCase):
             ),
             [],
         )
+        payload["visibility"] = "table"
+        table_mode = self.post_json("/api/v1/value-settings", payload)
+        self.assertEqual(table_mode.status_code, 200)
+        store.record_status(
+            CLIENT_ID,
+            STATUS_RESPONSE,
+            None,
+            "2026-12-28T19:32:00+00:00",
+        )
+        table_detail = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        table_temperature = next(
+            value
+            for value in table_detail["sensorValues"]
+            if value["valueName"] == "Temperatur (°C)"
+        )
+        self.assertEqual(table_temperature["visibility"], "table")
+        self.assertEqual(len(table_temperature["history"]), 1)
 
     def test_lock_stops_polling_and_invalidates_session(self):
         self.assertEqual(self.initialize().status_code, 200)

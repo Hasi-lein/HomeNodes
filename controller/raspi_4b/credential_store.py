@@ -26,7 +26,7 @@ MIN_VALUE_GRAPH_ENTRIES = 10
 MAX_VALUE_GRAPH_ENTRIES = 1000
 DEFAULT_VALUE_WIDTH_PERCENT = 50
 VALUE_WIDTH_OPTIONS = (25, 50, 100)
-VALUE_VISIBILITY_OPTIONS = ("off", "on", "graph")
+VALUE_VISIBILITY_OPTIONS = ("off", "on", "graph", "table")
 KDF_SALT_BYTES = 16
 GCM_NONCE_BYTES = 12
 KDF_N = 2**15
@@ -479,7 +479,7 @@ class EncryptedStateStore:
                 ):
                     continue
                 settings = sensor_settings.get(value_name, {})
-                if settings.get("visibility") != "graph":
+                if settings.get("visibility") not in ("graph", "table"):
                     continue
                 entries = (
                     value_history.setdefault(client_id, {})

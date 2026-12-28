@@ -148,12 +148,14 @@ h1 {
 }
 
 .security-form h3,
+.client-settings-form h4,
 .form-hint,
 .form-feedback {
   grid-column: 1 / -1;
 }
 
-.security-form h3 {
+.security-form h3,
+.client-settings-form h4 {
   margin: 0;
   font-size: 0.96rem;
 }
@@ -304,6 +306,7 @@ h1 {
   height: auto;
   margin-top: 12px;
   overflow: visible;
+  touch-action: pan-y;
 }
 
 .sensor-value-graph polyline {
@@ -315,6 +318,102 @@ h1 {
 
 .sensor-value-graph circle {
   fill: #356746;
+  stroke: #fff;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.sensor-value-graph circle.is-active {
+  stroke-width: 2;
+}
+
+.sensor-value-chart {
+  position: relative;
+  margin-top: 12px;
+}
+
+.sensor-value-chart .sensor-value-graph {
+  margin-top: 4px;
+}
+
+.sensor-value-legend {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #687870;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.sensor-value-legend-marker {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #356746;
+}
+
+.sensor-value-tooltip {
+  position: absolute;
+  z-index: 1;
+  top: 28px;
+  max-width: min(250px, calc(100% - 16px));
+  padding: 8px 10px;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 96%);
+  box-shadow: 0 5px 18px rgb(32 48 42 / 12%);
+  color: #20302a;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  pointer-events: none;
+  white-space: pre-line;
+}
+
+.sensor-value-table-wrap {
+  max-height: 240px;
+  overflow: auto;
+  margin-top: 12px;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+}
+
+.sensor-value-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  text-align: left;
+}
+
+.sensor-value-table th,
+.sensor-value-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #edf1ee;
+}
+
+.sensor-value-table th {
+  position: sticky;
+  top: 0;
+  background: #f4f7f5;
+}
+
+.sensor-value-table td:last-child {
+  font-weight: 650;
+  text-align: right;
+}
+
+.value-settings-section-title {
+  margin: 20px 0 0;
+  font-size: 1rem;
+}
+
+.client-settings-list {
+  display: grid;
+  gap: 14px;
+}
+
+.client-settings-list .client-settings-form {
+  margin-top: 0;
 }
 
 .value-settings-dialog {

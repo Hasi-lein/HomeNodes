@@ -6,6 +6,7 @@ const valueSettingsButton = document.getElementById("value-settings-button");
 const valueSettingsDialog = document.getElementById("value-settings-dialog");
 const valueSettingsList = document.getElementById("value-settings-list");
 const valueSettingsFeedback = document.getElementById("value-settings-feedback");
+const clientSettingsList = document.getElementById("client-settings-list");
 const closeValueSettingsButton = document.getElementById("close-value-settings");
 const clientCards = new Map();
 let refreshTimer = null;
@@ -258,7 +259,7 @@ function createCertificateForm(client) {
 function createSettingsForm(client) {
   const form = createElement("form", "security-form client-settings-form");
   form.append(
-    createElement("h4", "", "API-Zugangsdaten und Aktualisierung"),
+    createElement("h4", "", client.hostname),
     createElement(
       "p",
       "form-hint",
@@ -391,34 +392,51 @@ function graphNumber(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-function createValueGraph(history) {
-  const values = (history || [])
-    .map((entry) => graphNumber(entry.value))
-    .filter((value) => value !== null);
-  if (values.length === 0) {
-    return createElement("p", "sensor-value-meta", "Warte auf Messpunkte für den Graphen.");
+function createValueGraph(value) {
+  const samples = (value.history || [])
+    .map((entry) => ({ ...entry, numericValue: graphNumber(entry.value) }))
+    .filter((entry) => entry.numericValue !== null);
+  if (samples.length === 0) {
+    return createElement(
+      "p",
+      "sensor-value-meta",
+      "Warte auf Messpunkte für den Graphen.",
+    );
   }
+  const chart = createElement("div", "sensor-value-chart");
+  const legend = createElement("div", "sensor-value-legend");
+  const legendMarker = createElement("span", "sensor-value-legend-marker");
+  const legendText = createElement(
+    "span",
+    "",
+    `${value.valueName} (${value.valueType || "Wert"})`,
+  );
+  legend.append(legendMarker, legendText);
+
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.classList.add("sensor-value-graph");
   svg.setAttribute("viewBox", "0 0 400 120");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "Messwertverlauf");
-  const minimum = Math.min(...values);
-  const maximum = Math.max(...values);
+  const minimum = Math.min(...samples.map((sample) => sample.numericValue));
+  const maximum = Math.max(...samples.map((sample) => sample.numericValue));
   const range = maximum - minimum || 1;
-  const points = values.map((value, index) => {
-    const x = values.length === 1 ? 394 : 6 + (index * 388) / (values.length - 1);
-    const y = 110 - ((value - minimum) / range) * 100;
-    return `${x},${y}`;
+  const points = samples.map((sample, index) => {
+    const x = samples.length === 1
+      ? 394
+      : 6 + (index * 388) / (samples.length - 1);
+    const y = 110 - ((sample.numericValue - minimum) / range) * 100;
+    return { x, y, sample };
   });
+  const idlePointRadius = points.length === 1 ? "4" : "2.5";
   if (points.length === 1) {
     const point = document.createElementNS(
       "http://www.w3.org/2000/svg",
       "circle",
     );
     point.setAttribute("cx", "394");
-    point.setAttribute("cy", points[0].split(",")[1]);
-    point.setAttribute("r", "5");
+    point.setAttribute("cy", String(points[0].y));
+    point.setAttribute("r", "4");
     point.classList.add("graph-point");
     svg.append(point);
   } else {
@@ -426,10 +444,127 @@ function createValueGraph(history) {
       "http://www.w3.org/2000/svg",
       "polyline",
     );
-    line.setAttribute("points", points.join(" "));
+    line.setAttribute(
+      "points",
+      points.map((point) => `${point.x},${point.y}`).join(" "),
+    );
     svg.append(line);
+    for (const point of points) {
+      const marker = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "circle",
+      );
+      marker.setAttribute("cx", String(point.x));
+      marker.setAttribute("cy", String(point.y));
+      marker.setAttribute("r", "2.5");
+      marker.classList.add("graph-point");
+      svg.append(marker);
+    }
   }
-  return svg;
+  const tooltip = createElement("div", "sensor-value-tooltip");
+  tooltip.setAttribute("role", "status");
+  tooltip.hidden = true;
+  chart.append(legend, svg, tooltip);
+
+  chart.addEventListener("pointermove", (event) => {
+    const bounds = svg.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const pointerX = ((event.clientX - bounds.left) / bounds.width) * 400;
+    const pointerY = ((event.clientY - bounds.top) / bounds.height) * 120;
+    let nearestPoint = null;
+    let nearestDistance = Infinity;
+    for (const point of points) {
+      const distance = Math.hypot(
+        ((point.x - pointerX) * bounds.width) / 400,
+        ((point.y - pointerY) * bounds.height) / 120,
+      );
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestPoint = point;
+      }
+    }
+    if (!nearestPoint || nearestDistance > 24) {
+      tooltip.hidden = true;
+      svg.querySelectorAll(".graph-point.is-active").forEach((marker) => {
+        marker.classList.remove("is-active");
+        marker.setAttribute("r", idlePointRadius);
+      });
+      return;
+    }
+    svg.querySelectorAll(".graph-point.is-active").forEach((marker) => {
+      marker.classList.remove("is-active");
+      marker.setAttribute("r", idlePointRadius);
+    });
+    const markerIndex = points.indexOf(nearestPoint);
+    const markers = svg.querySelectorAll(".graph-point");
+    if (markers.length > markerIndex) {
+      markers[markerIndex].classList.add("is-active");
+      markers[markerIndex].setAttribute("r", "5");
+    }
+    tooltip.textContent = [
+      formatSampleTime(nearestPoint.sample.sampledAt),
+      `${value.valueName}: ${nearestPoint.sample.value}`,
+    ].join("\n");
+    tooltip.hidden = false;
+    const maxLeft = Math.max(8, chart.clientWidth - tooltip.offsetWidth - 8);
+    const left = Math.min(
+      Math.max(8, event.clientX - chart.getBoundingClientRect().left + 12),
+      maxLeft,
+    );
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = "8px";
+  });
+  chart.addEventListener("pointerleave", () => {
+    tooltip.hidden = true;
+    svg.querySelectorAll(".graph-point.is-active").forEach((marker) => {
+      marker.classList.remove("is-active");
+      marker.setAttribute("r", idlePointRadius);
+    });
+  });
+  return chart;
+}
+
+function formatSampleTime(timestamp) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return String(timestamp || "Unbekannt");
+  return date.toLocaleString("de-DE", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function createValueTable(value) {
+  const wrapper = createElement("div", "sensor-value-table-wrap");
+  const table = document.createElement("table");
+  table.className = "sensor-value-table";
+  const head = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  headerRow.append(
+    createElement("th", "", "Zeit"),
+    createElement("th", "", "Wert"),
+  );
+  head.append(headerRow);
+  const body = document.createElement("tbody");
+  for (const sample of [...(value.history || [])].reverse()) {
+    const row = document.createElement("tr");
+    row.append(
+      createElement("td", "", formatSampleTime(sample.sampledAt)),
+      createElement("td", "", String(sample.value)),
+    );
+    body.append(row);
+  }
+  table.append(head, body);
+  wrapper.append(table);
+  if (body.childElementCount === 0) {
+    wrapper.append(
+      createElement("p", "sensor-value-meta", "Noch keine Messungen gespeichert."),
+    );
+  }
+  return wrapper;
 }
 
 function createSensorValueCard(value) {
@@ -452,7 +587,11 @@ function createSensorValueCard(value) {
     createElement(
       "p",
       "sensor-value-meta",
-      `${value.valueType || "Wert"} · ${value.visibility === "graph" ? `${(value.history || []).length}/${value.maxEntries} Einträge` : "Aktueller Wert"}`,
+      `${value.valueType || "Wert"} · ${
+        value.visibility === "graph" || value.visibility === "table"
+          ? `${(value.history || []).length}/${value.maxEntries} Einträge`
+          : "Aktueller Wert"
+      }`,
     ),
   );
   if (value.missing) {
@@ -465,7 +604,9 @@ function createSensorValueCard(value) {
     );
   }
   if (value.visibility === "graph") {
-    card.append(createValueGraph(value.history));
+    card.append(createValueGraph(value));
+  } else if (value.visibility === "table") {
+    card.append(createValueTable(value));
   }
   return card;
 }
@@ -532,7 +673,6 @@ function updateClientCard(client, unlocked, updateStatus = true) {
   if (accessChanged) {
     entry.controls.replaceChildren();
     if (unlocked) {
-      entry.controls.append(createSettingsForm(client));
       entry.controls.append(createCertificateForm(client));
     }
     entry.unlocked = unlocked;
@@ -671,11 +811,16 @@ function createValueSettingsRow(value) {
       { value: "off", label: "Aus" },
       { value: "on", label: "Ein" },
       { value: "graph", label: "Ein/Graph" },
+      { value: "table", label: "Tabelle" },
       { value: "delete", label: "Löschen" },
     ],
     value.visibility,
   );
-  const maxEntriesLabel = createElement("label", "", "Max. Graph-Einträge");
+  const maxEntriesLabel = createElement(
+    "label",
+    "",
+    "Max. gespeicherte Messungen",
+  );
   const maxEntries = document.createElement("input");
   maxEntries.type = "number";
   maxEntries.min = 10;
@@ -685,7 +830,9 @@ function createValueSettingsRow(value) {
   maxEntries.required = true;
   maxEntriesLabel.append(maxEntries);
   const updateMaxEntriesVisibility = () => {
-    maxEntriesLabel.hidden = visibility.select.value !== "graph";
+    maxEntriesLabel.hidden = !["graph", "table"].includes(
+      visibility.select.value,
+    );
   };
   visibility.select.addEventListener("change", updateMaxEntriesVisibility);
   updateMaxEntriesVisibility();
@@ -725,7 +872,7 @@ function createValueSettingsRow(value) {
       if (clientEntry) {
         await refreshClient(value.clientId);
       }
-      await loadValueSettings(false);
+      await loadValueSettings(false, false);
     } catch (error) {
       feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
       feedback.classList.add("is-error");
@@ -773,7 +920,24 @@ function renderValueSettings(values) {
   }
 }
 
-async function loadValueSettings(showLoading = true) {
+function renderClientSettings(clients) {
+  clientSettingsList.replaceChildren();
+  if (clients.length === 0) {
+    clientSettingsList.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Aktuell sind keine Clients per mDNS gefunden.",
+      ),
+    );
+    return;
+  }
+  for (const client of clients) {
+    clientSettingsList.append(createSettingsForm(client));
+  }
+}
+
+async function loadValueSettings(showLoading = true, updateClients = true) {
   if (showLoading) {
     valueSettingsFeedback.textContent = "";
     valueSettingsList.replaceChildren(
@@ -781,14 +945,24 @@ async function loadValueSettings(showLoading = true) {
     );
   }
   try {
-    const response = await fetch("/api/v1/value-settings", {
-      cache: "no-store",
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || `HTTP ${response.status}`);
+    const [settingsResponse, clientsResponse] = await Promise.all([
+      fetch("/api/v1/value-settings", { cache: "no-store" }),
+      fetch("/api/v1/clients", { cache: "no-store" }),
+    ]);
+    const [settings, clients] = await Promise.all([
+      settingsResponse.json(),
+      clientsResponse.json(),
+    ]);
+    if (!settingsResponse.ok) {
+      throw new Error(settings.error || `HTTP ${settingsResponse.status}`);
     }
-    renderValueSettings(result.values);
+    if (!clientsResponse.ok) {
+      throw new Error(clients.error || `HTTP ${clientsResponse.status}`);
+    }
+    if (updateClients) {
+      renderClientSettings(clients.clients);
+    }
+    renderValueSettings(settings.values);
   } catch (error) {
     valueSettingsList.replaceChildren(
       createElement(

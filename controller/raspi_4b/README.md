@@ -108,10 +108,15 @@ Open **Werte** in the dashboard to configure discovered sensor values:
 
 - **Aus** hides the value and pauses logging; existing history is retained.
 - **Ein** shows the current value and its name without recording history.
-- **Ein/Graph** shows the current value and a graph of recorded samples.
+- **Ein/Graph** shows the current value and a graph of recorded samples. The
+  graph includes a legend and a timestamp/value tooltip when hovering a sample.
+- **Tabelle** records samples and shows their timestamps and values in a
+  scrollable table.
 - **Löschen** deletes that value's history and switches it to **Aus**.
-- Graphs keep at most 10–1000 entries per value (100 by default). Each value
-  can be shown at 25%, 50%, or 100% of the available card width.
+- Graphs and tables keep at most 10–1000 entries per value (100 by default).
+  Each value can be shown at 25%, 50%, or 100% of the available card width.
+  API credentials and the client polling interval are configured in this same
+  settings menu.
 
 Settings and histories are encrypted in `data/controller-state.enc`.
 Collection starts on the next successful status response after selecting
