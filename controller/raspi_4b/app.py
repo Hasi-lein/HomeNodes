@@ -19,10 +19,15 @@ from waitress import serve
 from client_discovery import CLIENT_ID_PATTERN, MdnsClientDiscovery
 from credential_store import (
     DEFAULT_REFRESH_INTERVAL_SECONDS,
+    DEFAULT_VALUE_GRAPH_ENTRIES,
+    DEFAULT_VALUE_WIDTH_PERCENT,
     EncryptedStateError,
     EncryptedStateStore,
     InvalidPassphrase,
+    MAX_VALUE_GRAPH_ENTRIES,
+    MIN_VALUE_GRAPH_ENTRIES,
     MIN_PASSPHRASE_LENGTH,
+    VALUE_WIDTH_OPTIONS,
 )
 from device_client import read_client_status
 from status_service import ClientStatusService, StatusReader
@@ -116,12 +121,15 @@ def create_app(
         has_session = _has_unlock_session(app)
         if has_session:
             encrypted_state.ensure_clients([client_id])
+        statuses = encrypted_state.statuses() if has_session else {}
         return jsonify(
             {
                 "client": client_payload(
                     client_id,
                     discovered[client_id],
                     has_session,
+                    include_history=True,
+                    statuses=statuses,
                 ),
                 "unlocked": has_session,
             }
@@ -284,7 +292,112 @@ def create_app(
             }
         )
 
-    def client_payload(client_id: str, details: dict[str, object], unlocked: bool):
+    def sensor_value_entries(
+        client_id: str,
+        status_data: object,
+        include_history: bool,
+    ) -> list[dict[str, object]]:
+        configured = {
+            (item["sensorId"], item["valueName"]): item
+            for item in encrypted_state.configured_value_settings(client_id)
+        }
+        entries: list[dict[str, object]] = []
+        seen: set[tuple[str, str]] = set()
+        sensors = status_data.get("sensors") if isinstance(status_data, dict) else None
+        if isinstance(sensors, list):
+            for sensor in sensors:
+                if not isinstance(sensor, dict):
+                    continue
+                sensor_id = sensor.get("id")
+                sensor_values = sensor.get("values")
+                if not isinstance(sensor_id, str) or not isinstance(sensor_values, list):
+                    continue
+                for value in sensor_values:
+                    if not isinstance(value, dict):
+                        continue
+                    value_name = value.get("name")
+                    if not isinstance(value_name, str):
+                        continue
+                    key = (sensor_id, value_name)
+                    seen.add(key)
+                    settings = encrypted_state.value_settings(
+                        client_id,
+                        sensor_id,
+                        value_name,
+                    )
+                    saved_settings = configured.get(key, {})
+                    supplied_type = value.get("type")
+                    value_type = (
+                        supplied_type
+                        if isinstance(supplied_type, str)
+                        else saved_settings.get("valueType", "unknown")
+                    )
+                    mode = settings["visibility"]
+                    entries.append(
+                        {
+                            **settings,
+                            "clientId": client_id,
+                            "sensorId": sensor_id,
+                            "sensorName": sensor.get("name")
+                            or saved_settings.get("sensorName", sensor_id),
+                            "valueName": value_name,
+                            "valueType": value_type,
+                            "value": value.get("value"),
+                            "missing": (
+                                "value" not in value or value.get("value") is None
+                            ),
+                            "history": (
+                                encrypted_state.value_history(
+                                    client_id,
+                                    sensor_id,
+                                    value_name,
+                                )
+                                if include_history and mode == "graph"
+                                else []
+                            ),
+                        }
+                    )
+        for key, settings in configured.items():
+            if key in seen:
+                continue
+            sensor_id, value_name = key
+            visibility = settings.get("visibility", "on")
+            entries.append(
+                {
+                    "clientId": client_id,
+                    "sensorId": sensor_id,
+                    "sensorName": settings.get("sensorName", sensor_id),
+                    "valueName": value_name,
+                    "valueType": settings.get("valueType", "unknown"),
+                    "value": None,
+                    "missing": True,
+                    "visibility": visibility,
+                    "maxEntries": settings.get(
+                        "maxEntries", DEFAULT_VALUE_GRAPH_ENTRIES
+                    ),
+                    "widthPercent": settings.get(
+                        "widthPercent", DEFAULT_VALUE_WIDTH_PERCENT
+                    ),
+                    "history": (
+                        encrypted_state.value_history(
+                            client_id,
+                            sensor_id,
+                            value_name,
+                        )
+                        if include_history and visibility == "graph"
+                        else []
+                    ),
+                }
+            )
+        return entries
+
+    def client_payload(
+        client_id: str,
+        details: dict[str, object],
+        unlocked: bool,
+        include_history: bool = False,
+        statuses: dict[str, dict[str, object]] | None = None,
+    ):
         certificate_directory: Path = app.extensions["certificate_directory"]
         settings = (
             encrypted_state.client_settings(client_id)
@@ -295,8 +408,15 @@ def create_app(
             }
         )
         status_data = (
-            encrypted_state.statuses().get(client_id)
+            (statuses if statuses is not None else encrypted_state.statuses()).get(
+                client_id
+            )
             if unlocked
+            else None
+        )
+        status_body = (
+            status_data.get("data")
+            if isinstance(status_data, dict)
             else None
         )
         return {
@@ -306,6 +426,15 @@ def create_app(
             ).is_file(),
             **settings,
             "status": status_data,
+            "sensorValues": (
+                sensor_value_entries(
+                    client_id,
+                    status_body,
+                    include_history,
+                )
+                if unlocked
+                else []
+            ),
         }
 
     @app.get("/api/v1/clients")
@@ -317,6 +446,7 @@ def create_app(
             else {}
         )
         has_session = _has_unlock_session(app)
+        statuses = encrypted_state.statuses() if has_session else {}
         if has_session:
             encrypted_state.ensure_clients(
                 [
@@ -327,7 +457,12 @@ def create_app(
                 ]
             )
         result = [
-            client_payload(client_id, details, has_session)
+            client_payload(
+                client_id,
+                details,
+                has_session,
+                statuses=statuses,
+            )
             for client_id, details in sorted(discovered.items())
             if isinstance(client_id, str)
             and CLIENT_ID_PATTERN.fullmatch(client_id)
@@ -338,6 +473,123 @@ def create_app(
                 "discoveryError": app.extensions["discovery_error"],
                 "serviceActive": status_service.is_running,
                 "unlocked": has_session,
+            }
+        )
+
+    @app.get("/api/v1/value-settings")
+    def value_settings():
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        statuses = encrypted_state.statuses()
+        configured = encrypted_state.configured_value_settings()
+        client_ids = set(statuses)
+        client_ids.update(item["clientId"] for item in configured)
+        discovery_instance = app.extensions["mdns_discovery"]
+        discovered = (
+            discovery_instance.snapshot()
+            if discovery_instance is not None
+            else {}
+        )
+        client_ids.update(
+            client_id
+            for client_id in discovered
+            if isinstance(client_id, str)
+            and CLIENT_ID_PATTERN.fullmatch(client_id)
+        )
+        values = []
+        for client_id in sorted(client_ids):
+            status_entry = statuses.get(client_id, {})
+            status_data = (
+                status_entry.get("data")
+                if isinstance(status_entry, dict)
+                else None
+            )
+            details = discovered.get(client_id, {})
+            client_name = (
+                details.get("hostname")
+                if isinstance(details, dict)
+                else None
+            ) or client_id
+            values.extend(
+                {
+                    **entry,
+                    "clientName": client_name,
+                }
+                for entry in sensor_value_entries(
+                    client_id,
+                    status_data,
+                    include_history=True,
+                )
+            )
+        values.sort(
+            key=lambda item: (
+                item["clientName"],
+                item["sensorName"],
+                item["valueName"],
+            )
+        )
+        return jsonify(
+            {
+                "values": values,
+                "minimumEntries": MIN_VALUE_GRAPH_ENTRIES,
+                "maximumEntries": MAX_VALUE_GRAPH_ENTRIES,
+                "widthOptions": VALUE_WIDTH_OPTIONS,
+            }
+        )
+
+    @app.post("/api/v1/value-settings")
+    def update_value_settings():
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        required_fields = {
+            "clientId",
+            "sensorId",
+            "sensorName",
+            "valueName",
+            "valueType",
+            "visibility",
+            "maxEntries",
+            "widthPercent",
+        }
+        if set(payload) != required_fields:
+            return jsonify({"error": "Invalid value settings fields"}), 400
+        client_id = payload["clientId"]
+        if (
+            not isinstance(client_id, str)
+            or not CLIENT_ID_PATTERN.fullmatch(client_id)
+        ):
+            return jsonify({"error": "Invalid client ID"}), 400
+        try:
+            visibility = encrypted_state.update_value_settings(
+                client_id,
+                payload["sensorId"],
+                payload["sensorName"],
+                payload["valueName"],
+                payload["valueType"],
+                payload["visibility"],
+                payload["maxEntries"],
+                payload["widthPercent"],
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOG.error(
+                "Could not update value settings for %s: %s",
+                client_id,
+                error,
+            )
+            return jsonify({"error": str(error)}), 400
+        return jsonify(
+            {
+                "visibility": visibility,
+                "message": (
+                    "Messwert-Historie gelöscht; Anzeige steht auf Aus."
+                    if payload["visibility"] == "delete"
+                    else "Messwert-Einstellungen gespeichert."
+                ),
             }
         )
 

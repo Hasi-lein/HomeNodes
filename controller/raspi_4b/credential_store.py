@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import secrets
@@ -19,6 +20,13 @@ MIN_PASSPHRASE_LENGTH = 16
 MIN_REFRESH_INTERVAL_SECONDS = 15
 MAX_REFRESH_INTERVAL_SECONDS = 3600
 DEFAULT_REFRESH_INTERVAL_SECONDS = 60
+DEFAULT_VALUE_VISIBILITY = "on"
+DEFAULT_VALUE_GRAPH_ENTRIES = 100
+MIN_VALUE_GRAPH_ENTRIES = 10
+MAX_VALUE_GRAPH_ENTRIES = 1000
+DEFAULT_VALUE_WIDTH_PERCENT = 50
+VALUE_WIDTH_OPTIONS = (25, 50, 100)
+VALUE_VISIBILITY_OPTIONS = ("off", "on", "graph")
 KDF_SALT_BYTES = 16
 GCM_NONCE_BYTES = 12
 KDF_N = 2**15
@@ -267,6 +275,144 @@ class EncryptedStateStore:
                 for client_id, status in state["statuses"].items()
             }
 
+    def value_settings(
+        self,
+        client_id: str,
+        sensor_id: str,
+        value_name: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            state = self._require_state()
+            return dict(
+                state.get("valueSettings", {})
+                .get(client_id, {})
+                .get(sensor_id, {})
+                .get(
+                    value_name,
+                    {
+                        "visibility": DEFAULT_VALUE_VISIBILITY,
+                        "maxEntries": DEFAULT_VALUE_GRAPH_ENTRIES,
+                        "widthPercent": DEFAULT_VALUE_WIDTH_PERCENT,
+                    },
+                )
+            )
+
+    def configured_value_settings(
+        self,
+        client_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            state = self._require_state()
+            result = []
+            for configured_client_id, sensors in state.get(
+                "valueSettings", {}
+            ).items():
+                if client_id is not None and configured_client_id != client_id:
+                    continue
+                for sensor_id, values in sensors.items():
+                    for value_name, settings in values.items():
+                        result.append(
+                            {
+                                "clientId": configured_client_id,
+                                "sensorId": sensor_id,
+                                "valueName": value_name,
+                                **settings,
+                            }
+                        )
+            return result
+
+    def value_history(
+        self,
+        client_id: str,
+        sensor_id: str,
+        value_name: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            state = self._require_state()
+            history = (
+                state.get("valueHistory", {})
+                .get(client_id, {})
+                .get(sensor_id, {})
+                .get(value_name, [])
+            )
+            return [dict(entry) for entry in history]
+
+    def update_value_settings(
+        self,
+        client_id: str,
+        sensor_id: str,
+        sensor_name: str,
+        value_name: str,
+        value_type: str,
+        visibility: str,
+        max_entries: int,
+        width_percent: int,
+    ) -> str:
+        if (
+            not isinstance(sensor_id, str)
+            or not sensor_id
+            or len(sensor_id) > 128
+            or not isinstance(sensor_name, str)
+            or not sensor_name
+            or len(sensor_name) > 128
+            or not isinstance(value_name, str)
+            or not value_name
+            or len(value_name) > 128
+            or not isinstance(value_type, str)
+            or not value_type
+            or len(value_type) > 40
+            or not isinstance(visibility, str)
+            or visibility not in (*VALUE_VISIBILITY_OPTIONS, "delete")
+            or isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or not MIN_VALUE_GRAPH_ENTRIES
+            <= max_entries
+            <= MAX_VALUE_GRAPH_ENTRIES
+            or isinstance(width_percent, bool)
+            or width_percent not in VALUE_WIDTH_OPTIONS
+        ):
+            raise ValueError("Value-Einstellungen sind ungültig")
+
+        with self._lock:
+            state = self._require_state()
+            updated_state = dict(state)
+            value_settings = copy.deepcopy(state.get("valueSettings", {}))
+            value_history = copy.deepcopy(state.get("valueHistory", {}))
+            persisted_visibility = (
+                "off" if visibility == "delete" else visibility
+            )
+            settings = {
+                "sensorName": sensor_name,
+                "valueType": value_type,
+                "visibility": persisted_visibility,
+                "maxEntries": max_entries,
+                "widthPercent": width_percent,
+            }
+            value_settings.setdefault(client_id, {}).setdefault(
+                sensor_id, {}
+            )[value_name] = settings
+
+            history = (
+                value_history.setdefault(client_id, {})
+                .setdefault(sensor_id, {})
+                .get(value_name, [])
+            )
+            if visibility == "delete":
+                value_history[client_id][sensor_id].pop(value_name, None)
+            elif len(history) > max_entries:
+                value_history[client_id][sensor_id][value_name] = history[
+                    -max_entries:
+                ]
+
+            updated_state["valueSettings"] = value_settings
+            if value_history:
+                updated_state["valueHistory"] = value_history
+            else:
+                updated_state.pop("valueHistory", None)
+            self._persist_state(updated_state)
+            self._state = updated_state
+            return persisted_visibility
+
     def record_status(
         self,
         client_id: str,
@@ -290,8 +436,69 @@ class EncryptedStateStore:
                 entry["lastSuccessAt"] = sampled_at
             statuses[client_id] = entry
             updated_state["statuses"] = statuses
+            if data is not None:
+                self._record_value_history(
+                    updated_state,
+                    client_id,
+                    data,
+                    sampled_at,
+                )
             self._persist_state(updated_state)
             self._state = updated_state
+
+    @staticmethod
+    def _record_value_history(
+        state: dict[str, Any],
+        client_id: str,
+        data: dict[str, Any],
+        sampled_at: str,
+    ) -> None:
+        settings_by_sensor = state.get("valueSettings", {}).get(client_id, {})
+        if not settings_by_sensor:
+            return
+        sensors = data.get("sensors")
+        if not isinstance(sensors, list):
+            return
+        value_history = copy.deepcopy(state.get("valueHistory", {}))
+        for sensor in sensors:
+            if not isinstance(sensor, dict):
+                continue
+            sensor_id = sensor.get("id")
+            values = sensor.get("values")
+            if not isinstance(sensor_id, str) or not isinstance(values, list):
+                continue
+            sensor_settings = settings_by_sensor.get(sensor_id, {})
+            for value in values:
+                if not isinstance(value, dict):
+                    continue
+                value_name = value.get("name")
+                sampled_value = value.get("value")
+                if (
+                    not isinstance(value_name, str)
+                    or not isinstance(sampled_value, (str, int, float, bool))
+                ):
+                    continue
+                settings = sensor_settings.get(value_name, {})
+                if settings.get("visibility") != "graph":
+                    continue
+                entries = (
+                    value_history.setdefault(client_id, {})
+                    .setdefault(sensor_id, {})
+                    .setdefault(value_name, [])
+                )
+                entries.append(
+                    {
+                        "sampledAt": sampled_at,
+                        "value": sampled_value,
+                    }
+                )
+                max_entries = settings.get(
+                    "maxEntries", DEFAULT_VALUE_GRAPH_ENTRIES
+                )
+                if len(entries) > max_entries:
+                    del entries[:-max_entries]
+        if value_history:
+            state["valueHistory"] = value_history
 
     def _require_state(self) -> dict[str, Any]:
         if self._key is None or self._salt is None or self._state is None:
@@ -360,6 +567,63 @@ class EncryptedStateStore:
                 raise EncryptedStateError(
                     "Decrypted controller state has invalid client settings"
                 )
+        value_settings = state.get("valueSettings", {})
+        value_history = state.get("valueHistory", {})
+        if not isinstance(value_settings, dict) or not isinstance(value_history, dict):
+            raise EncryptedStateError(
+                "Decrypted controller state has invalid value settings"
+            )
+        for sensors in value_settings.values():
+            if not isinstance(sensors, dict):
+                raise EncryptedStateError(
+                    "Decrypted controller state has invalid value settings"
+                )
+            for values in sensors.values():
+                if not isinstance(values, dict):
+                    raise EncryptedStateError(
+                        "Decrypted controller state has invalid value settings"
+                    )
+                for settings in values.values():
+                    if (
+                        not isinstance(settings, dict)
+                        or not isinstance(settings.get("sensorName"), str)
+                        or not isinstance(settings.get("valueType"), str)
+                        or settings.get("visibility")
+                        not in VALUE_VISIBILITY_OPTIONS
+                        or isinstance(settings.get("maxEntries"), bool)
+                        or not isinstance(settings.get("maxEntries"), int)
+                        or not MIN_VALUE_GRAPH_ENTRIES
+                        <= settings["maxEntries"]
+                        <= MAX_VALUE_GRAPH_ENTRIES
+                        or isinstance(settings.get("widthPercent"), bool)
+                        or settings.get("widthPercent") not in VALUE_WIDTH_OPTIONS
+                    ):
+                        raise EncryptedStateError(
+                            "Decrypted controller state has invalid value settings"
+                        )
+        for sensors in value_history.values():
+            if not isinstance(sensors, dict):
+                raise EncryptedStateError(
+                    "Decrypted controller state has invalid value history"
+                )
+            for values in sensors.values():
+                if not isinstance(values, dict):
+                    raise EncryptedStateError(
+                        "Decrypted controller state has invalid value history"
+                    )
+                for entries in values.values():
+                    if not isinstance(entries, list) or not all(
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("sampledAt"), str)
+                        and isinstance(
+                            entry.get("value"),
+                            (str, int, float, bool),
+                        )
+                        for entry in entries
+                    ):
+                        raise EncryptedStateError(
+                            "Decrypted controller state has invalid value history"
+                        )
 
     @staticmethod
     def _derive_key(passphrase: str, salt: bytes) -> bytearray:

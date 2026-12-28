@@ -20,7 +20,39 @@ CERTIFICATE_PEM = (
 )
 STATUS_RESPONSE = {
     "client": {"clientId": CLIENT_ID, "status": "active"},
-    "sensors": [{"id": "room-climate", "temperatureC": 21.5}],
+    "sensors": [
+        {
+            "id": "pir-presence",
+            "name": "PIR-Bewegungsmelder",
+            "type": "PIR",
+            "status": "off",
+            "values": [
+                {
+                    "name": "Bewegung erkannt",
+                    "type": "bool",
+                    "value": "false",
+                }
+            ],
+        },
+        {
+            "id": "ir-relay-env-climate",
+            "name": "Temperatur und Luftfeuchtigkeit",
+            "type": "DHT20",
+            "status": "on",
+            "values": [
+                {
+                    "name": "Luftfeuchtigkeit",
+                    "type": "float",
+                    "value": "63.88006",
+                },
+                {
+                    "name": "Temperatur (°C)",
+                    "type": "float",
+                    "value": "21.90208",
+                },
+            ],
+        },
+    ],
 }
 
 
@@ -342,6 +374,126 @@ class ClientDashboardTests(unittest.TestCase):
         self.assertNotIn("apiUser", result)
         self.assertNotIn("apiPassword", result)
         self.assertNotIn(b"new-client-password", response.data)
+
+    def test_value_settings_and_graph_history_are_exposed_per_sensor_value(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        store = self.app.extensions["credential_store"]
+        store.record_status(
+            CLIENT_ID,
+            STATUS_RESPONSE,
+            None,
+            "2026-12-28T19:00:00+00:00",
+        )
+        catalog = self.client.get(
+            "/api/v1/value-settings",
+            base_url="https://localhost",
+        ).get_json()["values"]
+        initial = next(
+            value
+            for value in catalog
+            if value["valueName"] == "Temperatur (°C)"
+        )
+        self.assertEqual(initial["visibility"], "on")
+        self.assertEqual(initial["widthPercent"], 50)
+
+        payload = {
+            "clientId": CLIENT_ID,
+            "sensorId": "ir-relay-env-climate",
+            "sensorName": "Temperatur und Luftfeuchtigkeit",
+            "valueName": "Temperatur (°C)",
+            "valueType": "float",
+            "visibility": "graph",
+            "maxEntries": 10,
+            "widthPercent": 25,
+        }
+        response = self.post_json("/api/v1/value-settings", payload)
+        self.assertEqual(response.status_code, 200)
+
+        for sample in range(12):
+            data = {
+                **STATUS_RESPONSE,
+                "sensors": [
+                    {
+                        **sensor,
+                        "values": [
+                            {
+                                **value,
+                                "value": str(sample),
+                            }
+                            if value["name"] == "Temperatur (°C)"
+                            else value
+                            for value in sensor["values"]
+                        ],
+                    }
+                    for sensor in STATUS_RESPONSE["sensors"]
+                ],
+            }
+            store.record_status(
+                CLIENT_ID,
+                data,
+                None,
+                f"2026-12-28T19:{sample:02}:00+00:00",
+            )
+
+        detail = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        temperature = next(
+            value
+            for value in detail["sensorValues"]
+            if value["valueName"] == "Temperatur (°C)"
+        )
+        self.assertEqual(temperature["value"], "11")
+        self.assertEqual(temperature["visibility"], "graph")
+        self.assertEqual(temperature["widthPercent"], 25)
+        self.assertEqual(len(temperature["history"]), 10)
+        self.assertEqual(temperature["history"][0]["value"], "2")
+
+        missing_data = {
+            **STATUS_RESPONSE,
+            "sensors": [
+                {
+                    **sensor,
+                    "values": [
+                        value
+                        for value in sensor["values"]
+                        if value["name"] != "Temperatur (°C)"
+                    ],
+                }
+                for sensor in STATUS_RESPONSE["sensors"]
+            ],
+        }
+        store.record_status(
+            CLIENT_ID,
+            missing_data,
+            None,
+            "2026-12-28T19:31:00+00:00",
+        )
+        missing_detail = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        missing_temperature = next(
+            value
+            for value in missing_detail["sensorValues"]
+            if value["valueName"] == "Temperatur (°C)"
+        )
+        self.assertTrue(missing_temperature["missing"])
+        self.assertEqual(len(missing_temperature["history"]), 10)
+
+        payload["visibility"] = "delete"
+        deleted = self.post_json("/api/v1/value-settings", payload)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.get_json()["visibility"], "off")
+        self.assertEqual(
+            store.value_history(
+                CLIENT_ID,
+                "ir-relay-env-climate",
+                "Temperatur (°C)",
+            ),
+            [],
+        )
 
     def test_lock_stops_polling_and_invalidates_session(self):
         self.assertEqual(self.initialize().status_code, 200)

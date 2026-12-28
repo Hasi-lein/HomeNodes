@@ -66,9 +66,9 @@ API calls. The **Controller sperren** button stops polling and clears the
 in-memory state.
 
 Use a strong, unique master passphrase. Losing it makes the encrypted API
-credentials and saved status responses unrecoverable. Recovery requires SSH:
-from this directory, stop the app, remove only the encrypted state file, and
-start the app again:
+credentials, saved status responses, and value history unrecoverable. Recovery
+requires SSH: from this directory, stop the app, remove only the encrypted
+state file, and start the app again:
 
 ```sh
 docker compose stop raspi-4b
@@ -77,7 +77,7 @@ docker compose start raspi-4b
 ```
 
 Then use the new one-time setup token and initialize again with the API
-credentials. This also discards saved status responses.
+credentials. This also discards saved status responses and value history.
 
 The saved state is encrypted, but an attacker with control of a running,
 unlocked Pi can access its memory. Python and the operating system do not
@@ -100,10 +100,23 @@ TLS SNI and certificate hostname verification still use the announced
 `<CLIENT_ID>.local` hostname. This avoids depending on the host's DNS resolver
 for `.local` names. The client cards load their individual status detail over
 AJAX, at the configured per-client interval, without replacing other cards or
-their forms. The complete JSON object returned by the client is shown in the
-dashboard and saved as the latest response in the encrypted state file. No
-history or interpretation of the client-specific response schema is
-implemented yet.
+their forms. Current sensor values are shown individually according to their
+per-value visibility settings; the raw sensor JSON is not shown in the client
+cards.
+
+Open **Werte** in the dashboard to configure discovered sensor values:
+
+- **Aus** hides the value and pauses logging; existing history is retained.
+- **Ein** shows the current value and its name without recording history.
+- **Ein/Graph** shows the current value and a graph of recorded samples.
+- **Löschen** deletes that value's history and switches it to **Aus**.
+- Graphs keep at most 10–1000 entries per value (100 by default). Each value
+  can be shown at 25%, 50%, or 100% of the available card width.
+
+Settings and histories are encrypted in `data/controller-state.enc`.
+Collection starts on the next successful status response after selecting
+**Ein/Graph**. If a configured value is absent or `null` in a status response,
+its card is highlighted as an error.
 
 The dashboard and API-changing forms require HTTPS and same-origin requests.
 Per-client API credentials can be replaced from the dashboard while unlocked;

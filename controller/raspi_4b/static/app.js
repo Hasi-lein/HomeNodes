@@ -2,6 +2,11 @@ const securityPanel = document.getElementById("security-panel");
 const discoveryMessage = document.getElementById("discovery-message");
 const clientList = document.getElementById("client-list");
 const refreshButton = document.getElementById("refresh-clients");
+const valueSettingsButton = document.getElementById("value-settings-button");
+const valueSettingsDialog = document.getElementById("value-settings-dialog");
+const valueSettingsList = document.getElementById("value-settings-list");
+const valueSettingsFeedback = document.getElementById("value-settings-feedback");
+const closeValueSettingsButton = document.getElementById("close-value-settings");
 const clientCards = new Map();
 let refreshTimer = null;
 let emptyClientMessage = null;
@@ -326,20 +331,7 @@ function renderStatus(container, client) {
     return;
   }
   const status = client.status;
-  if (status && status.data) {
-    const response = createElement("pre", "status-response");
-    response.textContent = JSON.stringify(status.data, null, 2);
-    container.append(
-      response,
-      createElement(
-        "p",
-        "status-time",
-        status.lastSuccessAt
-          ? `Letzte erfolgreiche Abfrage: ${status.lastSuccessAt}`
-          : "",
-      ),
-    );
-  } else {
+  if (!status || !status.data) {
     container.append(
       createElement(
         "p",
@@ -347,7 +339,35 @@ function renderStatus(container, client) {
         "Warte auf die erste Statusantwort …",
       ),
     );
+    return;
   }
+  const visibleValues = (client.sensorValues || []).filter(
+    (value) => value.visibility !== "off",
+  );
+  if (visibleValues.length === 0) {
+    container.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Keine sichtbaren Sensorwerte konfiguriert.",
+      ),
+    );
+  } else {
+    const grid = createElement("div", "sensor-value-grid");
+    for (const value of visibleValues) {
+      grid.append(createSensorValueCard(value));
+    }
+    container.append(grid);
+  }
+  container.append(
+    createElement(
+      "p",
+      "status-time",
+      status.lastSuccessAt
+        ? `Letzte erfolgreiche Abfrage: ${status.lastSuccessAt}`
+        : "",
+    ),
+  );
   if (status && status.lastError) {
     container.append(
       createElement(
@@ -357,6 +377,97 @@ function renderStatus(container, client) {
       ),
     );
   }
+}
+
+function graphNumber(value) {
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string") {
+    const normalized = value.toLowerCase();
+    if (normalized === "true") return 1;
+    if (normalized === "false") return 0;
+    if (!normalized.trim()) return null;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function createValueGraph(history) {
+  const values = (history || [])
+    .map((entry) => graphNumber(entry.value))
+    .filter((value) => value !== null);
+  if (values.length === 0) {
+    return createElement("p", "sensor-value-meta", "Warte auf Messpunkte für den Graphen.");
+  }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("sensor-value-graph");
+  svg.setAttribute("viewBox", "0 0 400 120");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Messwertverlauf");
+  const minimum = Math.min(...values);
+  const maximum = Math.max(...values);
+  const range = maximum - minimum || 1;
+  const points = values.map((value, index) => {
+    const x = values.length === 1 ? 394 : 6 + (index * 388) / (values.length - 1);
+    const y = 110 - ((value - minimum) / range) * 100;
+    return `${x},${y}`;
+  });
+  if (points.length === 1) {
+    const point = document.createElementNS(
+      "http://www.w3.org/2000/svg",
+      "circle",
+    );
+    point.setAttribute("cx", "394");
+    point.setAttribute("cy", points[0].split(",")[1]);
+    point.setAttribute("r", "5");
+    point.classList.add("graph-point");
+    svg.append(point);
+  } else {
+    const line = document.createElementNS(
+      "http://www.w3.org/2000/svg",
+      "polyline",
+    );
+    line.setAttribute("points", points.join(" "));
+    svg.append(line);
+  }
+  return svg;
+}
+
+function createSensorValueCard(value) {
+  const card = createElement("article", "sensor-value-card");
+  card.style.gridColumn = `span ${Number(value.widthPercent || 50) / 25}`;
+  if (value.missing) {
+    card.classList.add("is-missing");
+  }
+  card.append(
+    createElement(
+      "h4",
+      "sensor-value-title",
+      `${value.sensorName} · ${value.valueName}`,
+    ),
+    createElement(
+      "p",
+      "sensor-value-reading",
+      value.missing ? "—" : String(value.value),
+    ),
+    createElement(
+      "p",
+      "sensor-value-meta",
+      `${value.valueType || "Wert"} · ${value.visibility === "graph" ? `${(value.history || []).length}/${value.maxEntries} Einträge` : "Aktueller Wert"}`,
+    ),
+  );
+  if (value.missing) {
+    card.append(
+      createElement(
+        "p",
+        "sensor-value-error",
+        "Fehler: Dieser Wert fehlt in der Statusantwort.",
+      ),
+    );
+  }
+  if (value.visibility === "graph") {
+    card.append(createValueGraph(value.history));
+  }
+  return card;
 }
 
 function createClientCard(client, unlocked) {
@@ -519,7 +630,173 @@ function syncClientList(clients, unlocked) {
     }
     if (!entry.element.isConnected) {
       clientList.append(entry.element);
+      if (unlocked) {
+        refreshClient(client.id);
+      }
     }
+  }
+}
+
+function createSettingsSelect(labelText, options, selectedValue) {
+  const label = createElement("label", "", labelText);
+  const select = document.createElement("select");
+  for (const option of options) {
+    const element = document.createElement("option");
+    element.value = option.value;
+    element.textContent = option.label;
+    select.append(element);
+  }
+  select.value = String(selectedValue);
+  label.append(select);
+  return { label, select };
+}
+
+function createValueSettingsRow(value) {
+  const form = createElement("form", "value-settings-row");
+  const name = createElement(
+    "div",
+    "value-settings-name",
+    value.valueName,
+  );
+  name.append(
+    createElement(
+      "small",
+      "",
+      `${value.valueType || "Wert"} · ${value.widthPercent}% Breite`,
+    ),
+  );
+  const visibility = createSettingsSelect(
+    "Sichtbarkeit",
+    [
+      { value: "off", label: "Aus" },
+      { value: "on", label: "Ein" },
+      { value: "graph", label: "Ein/Graph" },
+      { value: "delete", label: "Löschen" },
+    ],
+    value.visibility,
+  );
+  const maxEntriesLabel = createElement("label", "", "Max. Graph-Einträge");
+  const maxEntries = document.createElement("input");
+  maxEntries.type = "number";
+  maxEntries.min = 10;
+  maxEntries.max = 1000;
+  maxEntries.step = 1;
+  maxEntries.value = value.maxEntries || 100;
+  maxEntries.required = true;
+  maxEntriesLabel.append(maxEntries);
+  const updateMaxEntriesVisibility = () => {
+    maxEntriesLabel.hidden = visibility.select.value !== "graph";
+  };
+  visibility.select.addEventListener("change", updateMaxEntriesVisibility);
+  updateMaxEntriesVisibility();
+
+  const width = createSettingsSelect(
+    "Kachelbreite",
+    [
+      { value: "25", label: "25%" },
+      { value: "50", label: "50%" },
+      { value: "100", label: "100%" },
+    ],
+    value.widthPercent || 50,
+  );
+  const submit = createElement("button", "secondary-button", "Speichern");
+  submit.type = "submit";
+  const feedback = createElement("p", "value-settings-feedback");
+  feedback.setAttribute("aria-live", "polite");
+  form.append(name, visibility.label, maxEntriesLabel, width.label, submit, feedback);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    valueSettingsFeedback.textContent = "Einstellungen werden gespeichert …";
+    valueSettingsFeedback.classList.remove("is-error");
+    try {
+      const result = await postJson("/api/v1/value-settings", {
+        clientId: value.clientId,
+        sensorId: value.sensorId,
+        sensorName: value.sensorName,
+        valueName: value.valueName,
+        valueType: value.valueType || "unknown",
+        visibility: visibility.select.value,
+        maxEntries: Number(maxEntries.value),
+        widthPercent: Number(width.select.value),
+      });
+      valueSettingsFeedback.textContent = result.message;
+      const clientEntry = clientCards.get(value.clientId);
+      if (clientEntry) {
+        await refreshClient(value.clientId);
+      }
+      await loadValueSettings(false);
+    } catch (error) {
+      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
+function renderValueSettings(values) {
+  valueSettingsList.replaceChildren();
+  if (values.length === 0) {
+    valueSettingsList.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Noch keine Sensorwerte empfangen. Sobald ein Client Messwerte liefert, erscheinen sie hier.",
+      ),
+    );
+    return;
+  }
+  const groups = new Map();
+  for (const value of values) {
+    const key = `${value.clientId}\u0000${value.sensorId}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        clientName: value.clientName || value.clientId,
+        sensorName: value.sensorName || value.sensorId,
+        values: [],
+      });
+    }
+    groups.get(key).values.push(value);
+  }
+  for (const group of groups.values()) {
+    const section = createElement("section", "value-settings-group");
+    section.append(
+      createElement("h3", "", group.sensorName),
+      createElement("p", "value-settings-group-title", group.clientName),
+    );
+    for (const value of group.values) {
+      section.append(createValueSettingsRow(value));
+    }
+    valueSettingsList.append(section);
+  }
+}
+
+async function loadValueSettings(showLoading = true) {
+  if (showLoading) {
+    valueSettingsFeedback.textContent = "";
+    valueSettingsList.replaceChildren(
+      createElement("p", "client-list-message", "Messwerte werden geladen …"),
+    );
+  }
+  try {
+    const response = await fetch("/api/v1/value-settings", {
+      cache: "no-store",
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || `HTTP ${response.status}`);
+    }
+    renderValueSettings(result.values);
+  } catch (error) {
+    valueSettingsList.replaceChildren(
+      createElement(
+        "p",
+        "client-list-message is-error",
+        `Einstellungen konnten nicht geladen werden: ${error.message}`,
+      ),
+    );
   }
 }
 
@@ -540,6 +817,7 @@ async function refreshDashboard() {
     }
     updateRefreshTimer(security.unlocked);
     renderSecurity(security);
+    valueSettingsButton.hidden = !security.unlocked;
     discoveryMessage.hidden = !clients.discoveryError;
     discoveryMessage.textContent = clients.discoveryError
       ? `mDNS-Erkennung fehlgeschlagen: ${clients.discoveryError}`
@@ -554,4 +832,11 @@ async function refreshDashboard() {
 }
 
 refreshButton.addEventListener("click", refreshDashboard);
+valueSettingsButton.addEventListener("click", () => {
+  valueSettingsDialog.showModal();
+  loadValueSettings();
+});
+closeValueSettingsButton.addEventListener("click", () => {
+  valueSettingsDialog.close();
+});
 refreshDashboard();

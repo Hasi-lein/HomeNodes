@@ -27,6 +27,7 @@ body {
 .client-heading,
 .security-heading,
 .client-list-heading,
+.client-list-actions,
 .security-actions {
   display: flex;
   align-items: center;
@@ -132,6 +133,10 @@ h1 {
 
 .client-list-heading {
   margin-bottom: 12px;
+}
+
+.client-list-actions {
+  justify-content: flex-end;
 }
 
 .security-form {
@@ -247,6 +252,176 @@ h1 {
   overflow-wrap: anywhere;
 }
 
+.sensor-value-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sensor-value-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #dce5df;
+  border-radius: 12px;
+  background: #f8faf8;
+}
+
+.sensor-value-card.is-missing {
+  border: 2px solid #b33a2b;
+  background: #fff5f3;
+}
+
+.sensor-value-title {
+  margin: 0 0 8px;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.sensor-value-reading {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.sensor-value-error,
+.sensor-value-meta {
+  margin: 8px 0 0;
+  font-size: 0.8rem;
+}
+
+.sensor-value-error {
+  color: #a33b2a;
+}
+
+.sensor-value-meta {
+  color: #687870;
+}
+
+.sensor-value-graph {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 12px;
+  overflow: visible;
+}
+
+.sensor-value-graph polyline {
+  fill: none;
+  stroke: #356746;
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.sensor-value-graph circle {
+  fill: #356746;
+}
+
+.value-settings-dialog {
+  width: min(1050px, calc(100vw - 28px));
+  max-width: none;
+  max-height: calc(100vh - 28px);
+  padding: 22px;
+  overflow: auto;
+  border: 1px solid #dce5df;
+  border-radius: 16px;
+  color: #20302a;
+  background: #f8faf8;
+}
+
+.value-settings-dialog::backdrop {
+  background: rgb(17 30 23 / 55%);
+}
+
+.value-settings-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.value-settings-header h2 {
+  margin: 0;
+}
+
+.value-settings-list {
+  display: grid;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.value-settings-group {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #dce5df;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.value-settings-group h3 {
+  margin: 0 0 4px;
+}
+
+.value-settings-group-title {
+  margin: 0 0 12px;
+  color: #687870;
+  font-size: 0.82rem;
+}
+
+.value-settings-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.4fr) repeat(3, minmax(110px, 1fr)) auto;
+  align-items: end;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid #edf1ee;
+}
+
+.value-settings-name {
+  overflow-wrap: anywhere;
+  font-weight: 650;
+}
+
+.value-settings-name small {
+  display: block;
+  margin-top: 4px;
+  color: #687870;
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+.value-settings-row label {
+  display: grid;
+  gap: 6px;
+  color: #52645a;
+  font-size: 0.76rem;
+  font-weight: 650;
+}
+
+.value-settings-row select,
+.value-settings-row input {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 7px;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
+.value-settings-row .secondary-button {
+  min-height: 40px;
+}
+
+.value-settings-feedback {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 0.82rem;
+}
+
 .certificate-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -298,6 +473,20 @@ h1 {
   .certificate-form,
   .security-form {
     grid-template-columns: 1fr;
+  }
+
+  .value-settings-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .value-settings-name,
+  .value-settings-row button,
+  .value-settings-feedback {
+    grid-column: 1 / -1;
+  }
+
+  .value-settings-header {
+    flex-direction: column;
   }
 
   .security-form h3,

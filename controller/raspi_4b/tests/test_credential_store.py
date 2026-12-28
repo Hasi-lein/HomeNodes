@@ -137,6 +137,119 @@ class EncryptedStateStoreTests(unittest.TestCase):
             ("HomeNodes", API_PASSWORD),
         )
 
+    def test_graph_history_is_bounded_paused_and_deleted_per_value(self):
+        self.store.initialize(MASTER_PASSPHRASE)
+        settings = (
+            "esp32-one",
+            "climate",
+            "Climate sensor",
+            "Temperature",
+            "float",
+        )
+        self.store.update_value_settings(
+            *settings,
+            "graph",
+            10,
+            50,
+        )
+        for sample in range(12):
+            self.store.record_status(
+                "esp32-one",
+                {
+                    "sensors": [
+                        {
+                            "id": "climate",
+                            "values": [
+                                {
+                                    "name": "Temperature",
+                                    "type": "float",
+                                    "value": str(sample),
+                                }
+                            ],
+                        }
+                    ]
+                },
+                None,
+                f"2026-12-28T19:{sample:02}:00+00:00",
+            )
+
+        history = self.store.value_history("esp32-one", "climate", "Temperature")
+        self.assertEqual(len(history), 10)
+        self.assertEqual(history[0]["value"], "2")
+        self.store.lock()
+        self.store.unlock(MASTER_PASSPHRASE)
+        history_after_unlock = self.store.value_history(
+            "esp32-one",
+            "climate",
+            "Temperature",
+        )
+        self.assertEqual(history_after_unlock, history)
+
+        self.store.update_value_settings(
+            *settings,
+            "off",
+            10,
+            50,
+        )
+        self.store.record_status(
+            "esp32-one",
+            {
+                "sensors": [
+                    {
+                        "id": "climate",
+                        "values": [
+                            {
+                                "name": "Temperature",
+                                "type": "float",
+                                "value": "99",
+                            }
+                        ],
+                    }
+                ]
+            },
+            None,
+            "2026-12-28T19:30:00+00:00",
+        )
+        self.assertEqual(
+            self.store.value_history("esp32-one", "climate", "Temperature"),
+            history,
+        )
+
+        visibility = self.store.update_value_settings(
+            *settings,
+            "delete",
+            10,
+            50,
+        )
+        self.assertEqual(visibility, "off")
+        self.assertEqual(
+            self.store.value_history("esp32-one", "climate", "Temperature"),
+            [],
+        )
+        self.assertEqual(
+            self.store.value_settings(
+                "esp32-one",
+                "climate",
+                "Temperature",
+            )["visibility"],
+            "off",
+        )
+
+    def test_rejects_graph_entry_limits_outside_supported_range(self):
+        self.store.initialize(MASTER_PASSPHRASE)
+
+        with self.assertRaises(ValueError):
+            self.store.update_value_settings(
+                "esp32-one",
+                "climate",
+                "Climate sensor",
+                "Temperature",
+                "float",
+                "graph",
+                9,
+                50,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

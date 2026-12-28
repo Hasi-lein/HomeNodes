@@ -27,14 +27,38 @@
       </section>
       <div class="client-list-heading">
         <h2>Clients</h2>
-        <button id="refresh-clients" class="secondary-button" type="button">
-          Aktualisieren
-        </button>
+        <div class="client-list-actions">
+          <button id="value-settings-button" class="secondary-button" type="button" hidden>
+            ⚙ Werte
+          </button>
+          <button id="refresh-clients" class="secondary-button" type="button">
+            Aktualisieren
+          </button>
+        </div>
       </div>
       <section id="client-list" class="client-list" aria-live="polite">
         <p class="client-list-message">Suche mDNS-Clients …</p>
       </section>
     </main>
+    <dialog id="value-settings-dialog" class="value-settings-dialog" aria-labelledby="value-settings-title">
+      <div class="value-settings-header">
+        <div>
+          <p class="eyebrow">HOME NODES · MESSWERTE</p>
+          <h2 id="value-settings-title">Anzeige und Logging</h2>
+        </div>
+        <button id="close-value-settings" class="secondary-button" type="button">
+          Schließen
+        </button>
+      </div>
+      <p class="form-hint">
+        „Ein“ zeigt nur den aktuellen Wert. „Ein/Graph“ speichert Messpunkte und zeigt den Verlauf.
+        „Aus“ blendet den Wert aus und pausiert das Logging. „Löschen“ entfernt die Historie und stellt auf Aus.
+      </p>
+      <p id="value-settings-feedback" class="form-feedback" aria-live="polite"></p>
+      <div id="value-settings-list" class="value-settings-list">
+        <p class="client-list-message">Messwerte werden geladen …</p>
+      </div>
+    </dialog>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
   </body>
 </html>
