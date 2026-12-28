@@ -19,7 +19,7 @@ class Discovery(Protocol):
 
 
 StatusReader = Callable[
-    [str, str, int, str, str, str],
+    [str, str, int, list[str], str, str, str],
     dict[str, object],
 ]
 
@@ -109,10 +109,13 @@ class ClientStatusService:
                 continue
             hostname = details.get("hostname")
             port = details.get("port")
+            addresses = details.get("addresses")
             if (
                 not isinstance(hostname, str)
                 or isinstance(port, bool)
                 or not isinstance(port, int)
+                or not isinstance(addresses, list)
+                or not all(isinstance(address, str) for address in addresses)
             ):
                 self.state_store.record_status(
                     client_id,
@@ -126,6 +129,7 @@ class ClientStatusService:
                     client_id,
                     hostname,
                     port,
+                    addresses,
                     str(certificate_path),
                     api_user,
                     api_password,

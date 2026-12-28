@@ -91,10 +91,12 @@ in its client card. Do not upload a private key. The file is stored locally at
 
 The controller polls discovered clients every 60 seconds. Each request is
 restricted to HTTPS `GET /api/v1/status`, uses the same API credentials, and
-checks the certificate against the mDNS hostname. The complete JSON object
-returned by the client is shown in the dashboard and saved as the latest
-response in the encrypted state file. No history or interpretation of the
-client-specific response schema is implemented yet.
+connects to the IPv4 address from the mDNS announcement. TLS SNI and
+certificate hostname verification still use the announced `<CLIENT_ID>.local`
+hostname. This avoids depending on the host's DNS resolver for `.local` names.
+The complete JSON object returned by the client is shown in the dashboard and
+saved as the latest response in the encrypted state file. No history or
+interpretation of the client-specific response schema is implemented yet.
 
 The dashboard and API-changing forms require HTTPS and same-origin requests.
 API credentials can be replaced from the dashboard while unlocked; the values

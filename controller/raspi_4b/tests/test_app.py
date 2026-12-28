@@ -64,6 +64,7 @@ class ClientDashboardTests(unittest.TestCase):
         client_id,
         hostname,
         port,
+        addresses,
         certificate_path,
         api_user,
         api_password,
@@ -73,6 +74,7 @@ class ClientDashboardTests(unittest.TestCase):
                 client_id,
                 hostname,
                 port,
+                addresses,
                 certificate_path,
                 api_user,
                 api_password,
@@ -199,8 +201,11 @@ class ClientDashboardTests(unittest.TestCase):
         status = response.get_json()["clients"][0]["status"]
         encrypted_data = self.state_file.read_bytes()
 
-        self.assertEqual(self.status_requests[0][0:3], (CLIENT_ID, f"{CLIENT_ID}.local", 443))
-        self.assertEqual(self.status_requests[0][4:], ("HomeNodes", API_PASSWORD))
+        self.assertEqual(
+            self.status_requests[0][0:4],
+            (CLIENT_ID, f"{CLIENT_ID}.local", 443, ["192.168.1.12"]),
+        )
+        self.assertEqual(self.status_requests[0][5:], ("HomeNodes", API_PASSWORD))
         self.assertEqual(status["data"], STATUS_RESPONSE)
         self.assertIsNotNone(status["lastSuccessAt"])
         self.assertNotIn(API_PASSWORD.encode(), encrypted_data)
