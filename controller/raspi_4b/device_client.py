@@ -21,6 +21,10 @@ ScheduleWriter = Callable[
     [str, str, int, list[str], str, str, str, object],
     dict[str, object],
 ]
+ActuatorSettingWriter = Callable[
+    [str, str, int, list[str], str, str, str, str, object],
+    dict[str, object],
+]
 
 
 class DeviceApiError(RuntimeError):
@@ -110,6 +114,55 @@ def write_client_schedule(
     )
 
 
+def write_client_actuator_setting(
+    client_id: str,
+    hostname: str,
+    port: int,
+    addresses: Sequence[str],
+    certificate_path: str,
+    api_user: str,
+    api_password: str,
+    setting_id: str,
+    value: object,
+    timeout_seconds: float = 6.0,
+) -> dict[str, object]:
+    if setting_id == "mode":
+        if value not in ("on", "off", "auto"):
+            raise ValueError("Unsupported actuator mode")
+        path = "/api/v1/light"
+        body_data = {"mode": value}
+    elif setting_id == "defaultRunOnDurationMinutes":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= MAX_RUN_ON_MINUTES
+        ):
+            raise ValueError("Standard-Nachlaufzeit muss zwischen 0 und 1440 liegen")
+        path = "/api/v1/settings"
+        body_data = {setting_id: value}
+    else:
+        raise ValueError("Unsupported actuator setting")
+    body = json.dumps(
+        body_data,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return _request_client_json(
+        client_id,
+        hostname,
+        port,
+        addresses,
+        certificate_path,
+        api_user,
+        api_password,
+        "POST",
+        path,
+        body=body,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def validate_schedule_rules(value: object) -> list[dict[str, object]]:
     if not isinstance(value, list) or len(value) > MAX_SCHEDULE_RULES:
         raise ValueError("Zeitregeln müssen eine Liste mit höchstens 8 Einträgen sein")
@@ -176,6 +229,7 @@ def _request_client_json(
     if (method, path) not in {
         ("GET", "/api/v1/status"),
         ("POST", "/api/v1/settings"),
+        ("POST", "/api/v1/light"),
     }:
         raise ValueError("Unsupported client API operation")
     if (

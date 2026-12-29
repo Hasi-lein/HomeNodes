@@ -9,6 +9,7 @@
 #include <mbedtls/base64.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
@@ -36,10 +37,14 @@ constexpr unsigned long RADAR_STALE_TIMEOUT_MS = 2000;
 constexpr unsigned long MAX_SENSOR_DATA_AGE_MS = 30000;
 constexpr unsigned long HTTP_TIMEOUT_MS = 5000;
 constexpr size_t MAX_AUTH_HEADER_LENGTH = 160;
-constexpr size_t MAX_REQUEST_BODY_LENGTH = 128;
+constexpr size_t MAX_REQUEST_BODY_LENGTH = 2048;
 constexpr uint16_t MIN_TIMED_MINUTES = 1;
 constexpr uint16_t MAX_TIMED_MINUTES = 1440;
+constexpr uint16_t MAX_RUN_ON_MINUTES = 1440;
+constexpr uint16_t DEFAULT_RUN_ON_DURATION_MINUTES = 1;
+constexpr uint8_t MAX_SCHEDULE_RULES = 8;
 constexpr char SETTINGS_NAMESPACE[] = "radarlight";
+constexpr char AUTOMATION_SETTINGS_KEY[] = "actuatorConfig";
 constexpr char TIME_ZONE[] = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 const char WEB_UI_HTML[] PROGMEM = R"HTML(
@@ -113,6 +118,18 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       font: inherit;
     }
     .form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+    .schedule-rules { display: grid; gap: .65rem; }
+    .schedule-rule {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: .55rem;
+      padding: .7rem;
+      border: 1px solid var(--border);
+      border-radius: .7rem;
+    }
+    .schedule-rule-actions { display: flex; gap: .4rem; }
+    .schedule-rule-actions button { min-width: 2.75rem; }
+    .schedule-rule label[hidden] { display: none; }
     .hint, .updated { margin: .65rem 0 0; color: var(--muted); font-size: .88rem; }
     #notice { min-height: 1.5rem; margin: .8rem 0 0; font-weight: 600; }
     #notice.error { color: #a32121; }
@@ -135,6 +152,10 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       .layout { grid-template-columns: 1fr 1fr; align-items: start; }
       .wide { grid-column: 1 / -1; }
       .mode-buttons { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .schedule-rule {
+        grid-template-columns: 1fr 1fr 1fr 1fr auto;
+        align-items: end;
+      }
     }
     @media (prefers-color-scheme: dark) {
       :root { color: #e6edf2; background: #11191f; --border: #33434d; --muted: #b0bec7; }
@@ -176,23 +197,15 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
 
       <section class="card">
         <h2>Automatik einstellen</h2>
-        <form id="window-form">
-          <h3>Aktivzeit (Europe/Berlin)</h3>
-          <div class="form-row">
-            <label for="start-hour">Von (Stunde)
-              <input id="start-hour" name="autoStartHour" type="number" min="0" max="23" step="1" required>
-            </label>
-            <label for="end-hour">Bis (Stunde)
-              <input id="end-hour" name="autoEndHour" type="number" min="0" max="23" step="1" required>
-            </label>
-          </div>
-          <button type="submit" class="secondary">Zeitfenster speichern</button>
-        </form>
-        <form id="auto-duration-form">
-          <label for="auto-minutes">Nachlaufzeit nach letzter Präsenz (Minuten)
-            <input id="auto-minutes" name="automaticOnDurationMinutes" type="number" min="1" max="1440" step="1" required>
+        <form id="settings-form">
+          <label for="default-run-on-duration">Standard-Nachlaufzeit nach letzter Präsenz (Minuten)
+            <input id="default-run-on-duration" name="defaultRunOnDurationMinutes" type="number" min="0" max="1440" step="1" required>
           </label>
-          <button type="submit" class="secondary">Nachlaufzeit speichern</button>
+          <h3>Zeitregeln (Europe/Berlin)</h3>
+          <p class="hint">Bei überlappenden Regeln gilt die letzte passende Regel. Außerhalb aller Regeln verwendet Auto die Radarerkennung mit der Standard-Nachlaufzeit.</p>
+          <div id="schedule-rules" class="schedule-rules"></div>
+          <button id="add-schedule-rule" type="button" class="secondary">Zeitregel hinzufügen</button>
+          <button type="submit" class="secondary">Automatik speichern</button>
         </form>
       </section>
 
@@ -206,6 +219,7 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
     const notice = document.getElementById("notice");
     const details = document.getElementById("details");
     let hasLoadedSettings = false;
+    let scheduleRuleDraft = [];
 
     function showNotice(message, kind) {
       notice.textContent = message;
@@ -266,28 +280,217 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       }
     }
 
+    function addSensorGroup(parent, sensor) {
+      const section = document.createElement("section");
+      section.className = "details-card";
+      const heading = document.createElement("h3");
+      heading.textContent = sensor.name || sensor.id || "Sensor";
+      const list = document.createElement("dl");
+      list.className = "values";
+      addValue(list, "Typ", sensor.type);
+      addValue(list, "Status", sensor.status);
+      for (const value of sensor.values || []) {
+        addValue(list, value.name || "Messwert", value.value);
+      }
+      section.append(heading, list);
+      parent.append(section);
+    }
+
+    function formatActuatorSetting(setting) {
+      if (setting.id !== "scheduleRules" || !Array.isArray(setting.value)) {
+        return setting.value;
+      }
+      if (setting.value.length === 0) return "Keine Zeitregeln";
+      return setting.value.map((rule) => {
+        const duration = rule.runOnDurationMinutes === undefined
+          ? ""
+          : " · " + rule.runOnDurationMinutes + " min";
+        return rule.startTime + "–" + rule.endTime + ": " +
+          rule.operatingMode + duration;
+      }).join("; ");
+    }
+
+    function addActuatorGroup(parent, actuator) {
+      const section = document.createElement("section");
+      section.className = "details-card";
+      const heading = document.createElement("h3");
+      heading.textContent = actuator.name || actuator.id || "Aktor";
+      const list = document.createElement("dl");
+      list.className = "values";
+      addValue(list, "Zustand", actuator.state && actuator.state.value);
+      for (const setting of actuator.settings || []) {
+        addValue(list, setting.name || setting.id || "Einstellung",
+          formatActuatorSetting(setting));
+      }
+      section.append(heading, list);
+      parent.append(section);
+    }
+
+    function readScheduleRules() {
+      return [...document.querySelectorAll("#schedule-rules .schedule-rule")]
+        .map((row) => {
+          const read = (name) =>
+            row.querySelector('[data-field="' + name + '"]').value;
+          const rule = {
+            startTime: read("startTime"),
+            endTime: read("endTime"),
+            operatingMode: read("operatingMode")
+          };
+          const duration = read("runOnDurationMinutes");
+          if (rule.operatingMode === "auto" && duration !== "") {
+            rule.runOnDurationMinutes = Number(duration);
+          }
+          return rule;
+        });
+    }
+
+    function renderScheduleRules(rules) {
+      scheduleRuleDraft = rules.map((rule) => ({ ...rule }));
+      const container = document.getElementById("schedule-rules");
+      const addButton = document.getElementById("add-schedule-rule");
+      container.replaceChildren();
+      if (scheduleRuleDraft.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "empty";
+        empty.textContent =
+          "Keine Zeitregeln. Auto verwendet durchgehend die Radarerkennung.";
+        container.append(empty);
+      }
+
+      const updateButtons = () => {
+        const rows = [...container.querySelectorAll(".schedule-rule")];
+        rows.forEach((row, index) => {
+          row.querySelector('[data-action="move-up"]').disabled = index === 0;
+          row.querySelector('[data-action="move-down"]').disabled =
+            index === rows.length - 1;
+        });
+        addButton.disabled = rows.length >= 8;
+      };
+      const createRule = (rule, index) => {
+        const row = document.createElement("div");
+        row.className = "schedule-rule";
+        const field = (labelText, name, type, value) => {
+          const label = document.createElement("label");
+          label.textContent = labelText;
+          const input = document.createElement("input");
+          input.type = type;
+          input.dataset.field = name;
+          input.value = value ?? "";
+          if (type === "time") input.required = true;
+          if (name === "runOnDurationMinutes") {
+            input.min = 0;
+            input.max = 1440;
+            input.step = 1;
+          }
+          label.append(input);
+          row.append(label);
+          return { label, input };
+        };
+        field("Von", "startTime", "time", rule.startTime);
+        field("Bis", "endTime", "time", rule.endTime);
+
+        const modeLabel = document.createElement("label");
+        modeLabel.textContent = "Betriebsmodus";
+        const mode = document.createElement("select");
+        mode.dataset.field = "operatingMode";
+        for (const [value, labelText] of [
+          ["on", "Ein"], ["off", "Aus"], ["auto", "Sensor-Auto"]
+        ]) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = labelText;
+          mode.append(option);
+        }
+        mode.value = ["on", "off", "auto"].includes(rule.operatingMode)
+          ? rule.operatingMode
+          : "auto";
+        modeLabel.append(mode);
+        row.append(modeLabel);
+
+        const durationField = field(
+          "Nachlauf (Min.; leer = Standard)",
+          "runOnDurationMinutes",
+          "number",
+          rule.runOnDurationMinutes,
+        );
+        const updateDurationVisibility = () => {
+          durationField.label.hidden = mode.value !== "auto";
+        };
+        mode.addEventListener("change", updateDurationVisibility);
+        updateDurationVisibility();
+
+        const actions = document.createElement("div");
+        actions.className = "schedule-rule-actions";
+        const moveRule = (offset) => {
+          const current = [...container.querySelectorAll(".schedule-rule")];
+          const targetIndex = index + offset;
+          if (targetIndex < 0 || targetIndex >= current.length) return;
+          const updated = readScheduleRules();
+          [updated[index], updated[targetIndex]] =
+            [updated[targetIndex], updated[index]];
+          renderScheduleRules(updated);
+        };
+        const moveUp = document.createElement("button");
+        moveUp.type = "button";
+        moveUp.className = "secondary";
+        moveUp.textContent = "↑";
+        moveUp.title = "Regel nach oben verschieben";
+        moveUp.setAttribute("aria-label", moveUp.title);
+        moveUp.dataset.action = "move-up";
+        moveUp.addEventListener("click", () => moveRule(-1));
+        const moveDown = document.createElement("button");
+        moveDown.type = "button";
+        moveDown.className = "secondary";
+        moveDown.textContent = "↓";
+        moveDown.title = "Regel nach unten verschieben";
+        moveDown.setAttribute("aria-label", moveDown.title);
+        moveDown.dataset.action = "move-down";
+        moveDown.addEventListener("click", () => moveRule(1));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary";
+        remove.textContent = "Entfernen";
+        remove.addEventListener("click", () => {
+          const updated = readScheduleRules();
+          updated.splice(index, 1);
+          renderScheduleRules(updated);
+        });
+        actions.append(moveUp, moveDown, remove);
+        row.append(actions);
+        container.append(row);
+      };
+
+      scheduleRuleDraft.forEach(createRule);
+      updateButtons();
+    }
+
     function renderStatus(status) {
       details.replaceChildren();
       const client = status.client || {};
       const light = status.light || {};
+      const relayActuator = (status.actuators || []).find(
+        (actuator) => actuator.id === "radar-light-relay"
+      );
       addGroup(details, "Gerät", client, ["clock"]);
       addGroup(details, "Uhr", client.clock, []);
-      addGroup(details, "Licht", light, ["automaticWindow"]);
-      addGroup(details, "Automatisches Zeitfenster", light.automaticWindow, []);
+      addGroup(details, "Licht", light, ["scheduleRules"]);
       for (const sensor of status.sensors || []) {
-        addGroup(details, sensor.name || sensor.id || "Sensor", sensor, []);
+        addSensorGroup(details, sensor);
       }
       for (const actuator of status.actuators || []) {
-        addGroup(details, actuator.name || actuator.id || "Aktor", actuator, []);
+        addActuatorGroup(details, actuator);
       }
 
       document.querySelectorAll("[data-mode]").forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.mode === light.mode));
       });
-      if (!hasLoadedSettings && light.automaticWindow) {
-        document.getElementById("start-hour").value = light.automaticWindow.startHour ?? "";
-        document.getElementById("end-hour").value = light.automaticWindow.endHour ?? "";
-        document.getElementById("auto-minutes").value = light.automaticOnDurationMinutes ?? 1;
+      if (!hasLoadedSettings && relayActuator) {
+        const settings = Object.fromEntries(
+          (relayActuator.settings || []).map((setting) => [setting.id, setting.value])
+        );
+        document.getElementById("default-run-on-duration").value =
+          settings.defaultRunOnDurationMinutes ?? 1;
+        renderScheduleRules(settings.scheduleRules || []);
         hasLoadedSettings = true;
       }
       document.getElementById("updated").textContent =
@@ -335,26 +538,59 @@ const char WEB_UI_HTML[] PROGMEM = R"HTML(
       submitJson("/api/v1/light", { mode: "timed", durationMinutes: minutes }, "Zeitmodus aktiviert.");
     });
 
-    document.getElementById("window-form").addEventListener("submit", (event) => {
-      event.preventDefault();
-      const start = Number(event.currentTarget.elements.autoStartHour.value);
-      const end = Number(event.currentTarget.elements.autoEndHour.value);
-      if (!Number.isInteger(start) || !Number.isInteger(end) ||
-          start < 0 || start > 23 || end < 0 || end > 23 || start === end) {
-        showNotice("Stunden müssen 0–23 sein; Start und Ende müssen verschieden sein.", "error");
+    document.getElementById("add-schedule-rule").addEventListener("click", () => {
+      if (!hasLoadedSettings) {
+        showNotice("Automatik-Einstellungen wurden noch nicht geladen.", "error");
         return;
       }
-      submitJson("/api/v1/settings", { autoStartHour: start, autoEndHour: end }, "Zeitfenster gespeichert.");
+      if (scheduleRuleDraft.length >= 8) return;
+      const rules = readScheduleRules();
+      rules.push({
+        startTime: "08:00",
+        endTime: "09:00",
+        operatingMode: "auto"
+      });
+      renderScheduleRules(rules);
     });
 
-    document.getElementById("auto-duration-form").addEventListener("submit", (event) => {
+    document.getElementById("settings-form").addEventListener("submit", (event) => {
       event.preventDefault();
-      const minutes = Number(event.currentTarget.elements.automaticOnDurationMinutes.value);
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
-        showNotice("Die Nachlaufzeit muss zwischen 1 und 1440 Minuten liegen.", "error");
+      if (!hasLoadedSettings) {
+        showNotice("Automatik-Einstellungen wurden noch nicht geladen.", "error");
         return;
       }
-      submitJson("/api/v1/settings", { automaticOnDurationMinutes: minutes }, "Nachlaufzeit gespeichert.");
+      const defaultDuration = Number(
+        event.currentTarget.elements.defaultRunOnDurationMinutes.value
+      );
+      if (!Number.isInteger(defaultDuration) || defaultDuration < 0 ||
+          defaultDuration > 1440) {
+        showNotice("Die Standard-Nachlaufzeit muss zwischen 0 und 1440 Minuten liegen.", "error");
+        return;
+      }
+      const scheduleRules = readScheduleRules();
+      if (scheduleRules.length > 8) {
+        showNotice("Es sind höchstens acht Zeitregeln erlaubt.", "error");
+        return;
+      }
+      for (const rule of scheduleRules) {
+        if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rule.startTime) ||
+            !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rule.endTime) ||
+            rule.startTime === rule.endTime) {
+          showNotice("Jede Zeitregel braucht gültige, unterschiedliche Start- und Endzeiten.", "error");
+          return;
+        }
+        if (rule.runOnDurationMinutes !== undefined &&
+            (!Number.isInteger(rule.runOnDurationMinutes) ||
+             rule.runOnDurationMinutes < 0 ||
+             rule.runOnDurationMinutes > 1440)) {
+          showNotice("Die Nachlaufzeit einer Regel muss zwischen 0 und 1440 Minuten liegen.", "error");
+          return;
+        }
+      }
+      submitJson("/api/v1/settings", {
+        defaultRunOnDurationMinutes: defaultDuration,
+        scheduleRules
+      }, "Automatik gespeichert.");
     });
 
     document.getElementById("refresh").addEventListener("click", refreshStatus);
@@ -374,6 +610,14 @@ enum class LightMode : uint8_t {
   Auto,
 };
 
+struct ScheduleRule {
+  uint16_t startMinute;
+  uint16_t endMinute;
+  LightMode operatingMode;
+  uint16_t runOnDurationMinutes;
+  bool hasRunOnDuration;
+};
+
 struct RuntimeState {
   LightMode lightMode;
   bool relayIsOn;
@@ -386,19 +630,22 @@ struct RuntimeState {
   float relativeHumidityPercent;
   unsigned long dht20DataReceivedAt;
   unsigned long timedDeadline;
-  uint16_t autoStartHour;
-  uint16_t autoEndHour;
-  uint16_t automaticOnDurationMinutes;
+  uint16_t defaultRunOnDurationMinutes;
+  ScheduleRule scheduleRules[MAX_SCHEDULE_RULES];
+  uint8_t scheduleRuleCount;
   bool hasAutomaticOffTime;
   unsigned long automaticOffStartedAt;
+};
+
+struct EffectiveSchedule {
+  LightMode operatingMode;
+  uint16_t runOnDurationMinutes;
 };
 
 HardwareSerial radarSerial(2);
 Preferences settingsStore;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
-RuntimeState state = {
-    LightMode::Off, false, false, false, -1, 0,
-    false, 0.0F, 0.0F, 0, 0, 6, 22, 1, false, 0};
+RuntimeState state = {};
 LightMode persistedLightMode = LightMode::Off;
 httpd_handle_t httpsServer = nullptr;
 String basicAuthHeader;
@@ -549,24 +796,12 @@ bool isRadarFresh(const RuntimeState& runtimeState, unsigned long now) {
          now - runtimeState.lastRadarStateAt <= RADAR_STALE_TIMEOUT_MS;
 }
 
-bool isWithinAutomaticWindow(const RuntimeState& runtimeState,
-                             const struct tm& localTime) {
-  const uint16_t hour = static_cast<uint16_t>(localTime.tm_hour);
-  if (runtimeState.autoStartHour < runtimeState.autoEndHour) {
-    return hour >= runtimeState.autoStartHour &&
-           hour < runtimeState.autoEndHour;
-  }
-  return hour >= runtimeState.autoStartHour ||
-         hour < runtimeState.autoEndHour;
-}
-
 bool isAutomaticOffDelayActive(const RuntimeState& runtimeState,
-                               unsigned long now) {
+                               unsigned long now,
+                               uint16_t runOnDurationMinutes) {
   return runtimeState.hasAutomaticOffTime &&
          now - runtimeState.automaticOffStartedAt <
-             static_cast<unsigned long>(
-                 runtimeState.automaticOnDurationMinutes) *
-                 60000UL;
+             static_cast<unsigned long>(runOnDurationMinutes) * 60000UL;
 }
 
 const char* lightModeName(LightMode mode) {
@@ -581,6 +816,148 @@ const char* lightModeName(LightMode mode) {
       return "auto";
   }
   return "off";
+}
+
+bool isScheduleRuleActive(const ScheduleRule& rule, uint16_t minuteOfDay) {
+  if (rule.startMinute < rule.endMinute) {
+    return minuteOfDay >= rule.startMinute && minuteOfDay < rule.endMinute;
+  }
+  return minuteOfDay >= rule.startMinute || minuteOfDay < rule.endMinute;
+}
+
+EffectiveSchedule getEffectiveSchedule(const RuntimeState& runtimeState,
+                                       const struct tm& localTime) {
+  EffectiveSchedule effective = {
+      LightMode::Auto, runtimeState.defaultRunOnDurationMinutes};
+  const uint16_t minuteOfDay =
+      static_cast<uint16_t>(localTime.tm_hour * 60 + localTime.tm_min);
+  for (uint8_t index = 0; index < runtimeState.scheduleRuleCount; ++index) {
+    const ScheduleRule& rule = runtimeState.scheduleRules[index];
+    if (!isScheduleRuleActive(rule, minuteOfDay)) {
+      continue;
+    }
+    effective.operatingMode = rule.operatingMode;
+    effective.runOnDurationMinutes =
+        rule.hasRunOnDuration ? rule.runOnDurationMinutes
+                              : runtimeState.defaultRunOnDurationMinutes;
+  }
+  return effective;
+}
+
+bool parseTimeOfDay(const char* value, uint16_t& minuteOfDay) {
+  if (value == nullptr || std::strlen(value) != 5 || value[2] != ':' ||
+      value[0] < '0' || value[0] > '9' ||
+      value[1] < '0' || value[1] > '9' ||
+      value[3] < '0' || value[3] > '9' ||
+      value[4] < '0' || value[4] > '9') {
+    return false;
+  }
+  const uint8_t hour =
+      static_cast<uint8_t>((value[0] - '0') * 10 + value[1] - '0');
+  const uint8_t minute =
+      static_cast<uint8_t>((value[3] - '0') * 10 + value[4] - '0');
+  if (hour > 23 || minute > 59) {
+    return false;
+  }
+  minuteOfDay = static_cast<uint16_t>(hour * 60 + minute);
+  return true;
+}
+
+void formatTimeOfDay(uint16_t minuteOfDay, char* output, size_t outputSize) {
+  std::snprintf(output, outputSize, "%02u:%02u",
+                minuteOfDay / 60, minuteOfDay % 60);
+}
+
+bool parseScheduleRules(const JsonVariantConst& value,
+                        ScheduleRule* rules, uint8_t& ruleCount) {
+  if (!value.is<JsonArrayConst>()) {
+    return false;
+  }
+  const JsonArrayConst input = value.as<JsonArrayConst>();
+  if (input.size() > MAX_SCHEDULE_RULES) {
+    return false;
+  }
+  ruleCount = 0;
+  for (JsonVariantConst item : input) {
+    if (!item.is<JsonObjectConst>()) {
+      return false;
+    }
+    const JsonObjectConst object = item.as<JsonObjectConst>();
+    if ((object.size() != 3 && object.size() != 4) ||
+        !object["startTime"].is<const char*>() ||
+        !object["endTime"].is<const char*>() ||
+        !object["operatingMode"].is<const char*>()) {
+      return false;
+    }
+    const char* mode = object["operatingMode"] | "";
+    ScheduleRule rule = {};
+    if (!parseTimeOfDay(object["startTime"] | "", rule.startMinute) ||
+        !parseTimeOfDay(object["endTime"] | "", rule.endMinute) ||
+        rule.startMinute == rule.endMinute) {
+      return false;
+    }
+    if (std::strcmp(mode, "on") == 0) {
+      rule.operatingMode = LightMode::On;
+    } else if (std::strcmp(mode, "off") == 0) {
+      rule.operatingMode = LightMode::Off;
+    } else if (std::strcmp(mode, "auto") == 0) {
+      rule.operatingMode = LightMode::Auto;
+    } else {
+      return false;
+    }
+    if (object.size() == 4) {
+      if (rule.operatingMode != LightMode::Auto ||
+          !object["runOnDurationMinutes"].is<uint16_t>()) {
+        return false;
+      }
+      rule.runOnDurationMinutes =
+          object["runOnDurationMinutes"].as<uint16_t>();
+      if (rule.runOnDurationMinutes > MAX_RUN_ON_MINUTES) {
+        return false;
+      }
+      rule.hasRunOnDuration = true;
+    }
+    rules[ruleCount++] = rule;
+  }
+  return true;
+}
+
+void serializeScheduleRules(JsonArray output, const ScheduleRule* rules,
+                            uint8_t ruleCount) {
+  for (uint8_t index = 0; index < ruleCount; ++index) {
+    const ScheduleRule& rule = rules[index];
+    JsonObject item = output.add<JsonObject>();
+    char startTime[6];
+    char endTime[6];
+    formatTimeOfDay(rule.startMinute, startTime, sizeof(startTime));
+    formatTimeOfDay(rule.endMinute, endTime, sizeof(endTime));
+    item["startTime"] = startTime;
+    item["endTime"] = endTime;
+    item["operatingMode"] = lightModeName(rule.operatingMode);
+    if (rule.hasRunOnDuration) {
+      item["runOnDurationMinutes"] = rule.runOnDurationMinutes;
+    }
+  }
+}
+
+bool persistAutomationSettings(uint16_t defaultRunOnDurationMinutes,
+                               const ScheduleRule* rules,
+                               uint8_t ruleCount) {
+  if (!settingsStorageReady) {
+    return false;
+  }
+  JsonDocument document;
+  document["defaultRunOnDurationMinutes"] = defaultRunOnDurationMinutes;
+  serializeScheduleRules(
+      document["scheduleRules"].to<JsonArray>(), rules, ruleCount);
+  String serialized;
+  serializeJson(document, serialized);
+  if (settingsStore.putString(AUTOMATION_SETTINGS_KEY, serialized) !=
+      serialized.length()) {
+    Serial.println("Could not persist actuator automation settings.");
+    return false;
+  }
+  return true;
 }
 
 void updateLight() {
@@ -606,17 +983,28 @@ void updateLight() {
   } else if (snapshot.lightMode == LightMode::Auto) {
     struct tm localTime = {};
     const bool clockValid = getSynchronizedLocalTime(&localTime);
-    const bool withinWindow =
-        clockValid && isWithinAutomaticWindow(snapshot, localTime);
-    if (!withinWindow && snapshot.hasAutomaticOffTime) {
+    if (!clockValid) {
       portENTER_CRITICAL(&stateMux);
       state.hasAutomaticOffTime = false;
       portEXIT_CRITICAL(&stateMux);
+    } else {
+      const EffectiveSchedule effective =
+          getEffectiveSchedule(snapshot, localTime);
+      if (effective.operatingMode != LightMode::Auto &&
+          snapshot.hasAutomaticOffTime) {
+        portENTER_CRITICAL(&stateMux);
+        state.hasAutomaticOffTime = false;
+        portEXIT_CRITICAL(&stateMux);
+      }
+      if (effective.operatingMode == LightMode::On) {
+        shouldBeOn = true;
+      } else if (effective.operatingMode == LightMode::Auto) {
+        shouldBeOn =
+            (isRadarFresh(snapshot, now) && snapshot.radarPresenceDetected) ||
+            isAutomaticOffDelayActive(snapshot, now,
+                                      effective.runOnDurationMinutes);
+      }
     }
-    shouldBeOn =
-        withinWindow &&
-        ((isRadarFresh(snapshot, now) && snapshot.radarPresenceDetected) ||
-         isAutomaticOffDelayActive(snapshot, now));
   }
   setRelay(shouldBeOn);
 }
@@ -873,14 +1261,11 @@ void fillStatusResponse(JsonDocument& response) {
   light["relayStatus"] = snapshot.relayIsOn ? "on" : "off";
   light["motionDetected"] = radarFresh && snapshot.radarPresenceDetected;
   light["radarStatus"] = radarFresh ? "on" : "stale";
-  JsonObject schedule = light["automaticWindow"].to<JsonObject>();
-  schedule["startHour"] = snapshot.autoStartHour;
-  schedule["endHour"] = snapshot.autoEndHour;
-  schedule["timeZone"] = "Europe/Berlin";
-  schedule["active"] =
-      clockValid && isWithinAutomaticWindow(snapshot, localTime);
   light["automaticOnDurationMinutes"] =
-      snapshot.automaticOnDurationMinutes;
+      snapshot.defaultRunOnDurationMinutes;
+  serializeScheduleRules(light["scheduleRules"].to<JsonArray>(),
+                         snapshot.scheduleRules,
+                         snapshot.scheduleRuleCount);
   if (snapshot.lightMode == LightMode::Timed &&
       static_cast<int32_t>(snapshot.timedDeadline - now) > 0) {
     const unsigned long remainingMs = snapshot.timedDeadline - now;
@@ -896,22 +1281,39 @@ void fillStatusResponse(JsonDocument& response) {
   radar["name"] = "Waveshare HMMD mmWave";
   radar["type"] = "mmWave";
   radar["status"] = radarFresh ? "on" : "off";
-  radar["motionDetected"] =
-      radarFresh ? snapshot.radarPresenceDetected : false;
+  JsonArray radarValues = radar["values"].to<JsonArray>();
+  JsonObject motion = radarValues.add<JsonObject>();
+  motion["name"] = "Bewegung erkannt";
+  motion["type"] = "bool";
+  motion["value"] =
+      radarFresh && snapshot.radarPresenceDetected ? "true" : "false";
+  JsonObject distanceGate = radarValues.add<JsonObject>();
+  distanceGate["name"] = "Distanz-Gate";
+  distanceGate["type"] = "int";
   if (snapshot.radarDistanceGate >= 0) {
-    radar["distanceGate"] = snapshot.radarDistanceGate;
+    distanceGate["value"] = String(snapshot.radarDistanceGate);
+  } else {
+    distanceGate["value"] = nullptr;
   }
+
   JsonObject climate = sensors.add<JsonObject>();
   climate["id"] = "radar-light-climate";
   climate["name"] = "Temperatur und Luftfeuchtigkeit";
   climate["type"] = "DHT20";
   climate["status"] = sensorFresh ? "on" : "off";
+  JsonArray climateValues = climate["values"].to<JsonArray>();
+  JsonObject humidity = climateValues.add<JsonObject>();
+  humidity["name"] = "Luftfeuchtigkeit";
+  humidity["type"] = "float";
+  JsonObject temperature = climateValues.add<JsonObject>();
+  temperature["name"] = "Temperatur (°C)";
+  temperature["type"] = "float";
   if (sensorFresh) {
-    climate["temperatureC"] = snapshot.temperatureC;
-    climate["relativeHumidityPercent"] = snapshot.relativeHumidityPercent;
+    humidity["value"] = String(snapshot.relativeHumidityPercent, 5);
+    temperature["value"] = String(snapshot.temperatureC, 5);
   } else {
-    climate["temperatureC"] = nullptr;
-    climate["relativeHumidityPercent"] = nullptr;
+    humidity["value"] = nullptr;
+    temperature["value"] = nullptr;
   }
 
   JsonArray actuators = response["actuators"].to<JsonArray>();
@@ -919,7 +1321,40 @@ void fillStatusResponse(JsonDocument& response) {
   relay["id"] = "radar-light-relay";
   relay["name"] = "Lichtrelais";
   relay["type"] = "relay";
-  relay["status"] = snapshot.relayIsOn ? "on" : "off";
+  JsonObject relayState = relay["state"].to<JsonObject>();
+  relayState["type"] = "bool";
+  relayState["value"] = snapshot.relayIsOn;
+
+  JsonArray actuatorSettings = relay["settings"].to<JsonArray>();
+  JsonObject modeSetting = actuatorSettings.add<JsonObject>();
+  modeSetting["id"] = "mode";
+  modeSetting["name"] = "Betriebsmodus";
+  modeSetting["type"] = "enum";
+  modeSetting["value"] =
+      snapshot.lightMode == LightMode::Timed
+          ? "auto"
+          : lightModeName(snapshot.lightMode);
+  JsonArray modeOptions = modeSetting["options"].to<JsonArray>();
+  modeOptions.add("on");
+  modeOptions.add("off");
+  modeOptions.add("auto");
+
+  JsonObject durationSetting = actuatorSettings.add<JsonObject>();
+  durationSetting["id"] = "defaultRunOnDurationMinutes";
+  durationSetting["name"] = "Standard-Nachlaufzeit";
+  durationSetting["type"] = "integer";
+  durationSetting["value"] = snapshot.defaultRunOnDurationMinutes;
+  durationSetting["unit"] = "min";
+  durationSetting["min"] = 0;
+  durationSetting["max"] = MAX_RUN_ON_MINUTES;
+
+  JsonObject rulesSetting = actuatorSettings.add<JsonObject>();
+  rulesSetting["id"] = "scheduleRules";
+  rulesSetting["name"] = "Zeitregeln";
+  rulesSetting["type"] = "schedule";
+  serializeScheduleRules(
+      rulesSetting["value"].to<JsonArray>(), snapshot.scheduleRules,
+      snapshot.scheduleRuleCount);
 }
 
 esp_err_t webUiHandler(httpd_req_t* request) {
@@ -1010,75 +1445,94 @@ esp_err_t settingsHandler(httpd_req_t* request) {
   }
 
   JsonObjectConst body = document.as<JsonObjectConst>();
-  if (body.size() == 1 && body["automaticOnDurationMinutes"].is<uint16_t>()) {
-    const uint16_t duration =
+  const RuntimeState snapshot = getStateSnapshot();
+  uint16_t defaultRunOnDurationMinutes =
+      snapshot.defaultRunOnDurationMinutes;
+  ScheduleRule scheduleRules[MAX_SCHEDULE_RULES] = {};
+  uint8_t scheduleRuleCount = snapshot.scheduleRuleCount;
+  for (uint8_t index = 0; index < scheduleRuleCount; ++index) {
+    scheduleRules[index] = snapshot.scheduleRules[index];
+  }
+
+  const bool hasDefaultDuration =
+      body["defaultRunOnDurationMinutes"].is<uint16_t>();
+  const bool hasScheduleRules = body["scheduleRules"].is<JsonArrayConst>();
+  const bool onlyAutomationFields =
+      (hasDefaultDuration || hasScheduleRules) &&
+      body.size() ==
+          static_cast<size_t>(hasDefaultDuration) +
+              static_cast<size_t>(hasScheduleRules);
+  bool validRequest = false;
+  if (onlyAutomationFields &&
+      body.size() <= 2 &&
+      (!hasDefaultDuration ||
+       body["defaultRunOnDurationMinutes"].is<uint16_t>()) &&
+      (!hasScheduleRules ||
+       parseScheduleRules(body["scheduleRules"], scheduleRules,
+                         scheduleRuleCount))) {
+    if (hasDefaultDuration) {
+      defaultRunOnDurationMinutes =
+          body["defaultRunOnDurationMinutes"].as<uint16_t>();
+      validRequest = defaultRunOnDurationMinutes <= MAX_RUN_ON_MINUTES;
+    } else {
+      validRequest = true;
+    }
+  } else if (body.size() == 1 &&
+             body["automaticOnDurationMinutes"].is<uint16_t>()) {
+    const uint16_t legacyDuration =
         body["automaticOnDurationMinutes"].as<uint16_t>();
-    if (duration < MIN_TIMED_MINUTES || duration > MAX_TIMED_MINUTES) {
-      httpd_resp_set_status(request, "400 Bad Request");
-      httpd_resp_set_type(request, "application/json");
-      httpd_resp_sendstr(
-          request,
-          "{\"error\":\"automaticOnDurationMinutes must be from 1 to 1440\"}");
-      return ESP_OK;
+    if (legacyDuration >= MIN_TIMED_MINUTES &&
+        legacyDuration <= MAX_TIMED_MINUTES) {
+      defaultRunOnDurationMinutes = legacyDuration;
+      validRequest = true;
     }
-    const RuntimeState snapshot = getStateSnapshot();
-    if (!settingsStorageReady ||
-        (snapshot.automaticOnDurationMinutes != duration &&
-         settingsStore.putUShort("autoOnMins", duration) != sizeof(duration))) {
-      httpd_resp_set_status(request, "503 Service Unavailable");
-      httpd_resp_set_type(request, "application/json");
-      httpd_resp_sendstr(
-          request, "{\"error\":\"could_not_persist_auto_on_duration\"}");
-      return ESP_OK;
+  } else if (body.size() == 2 &&
+             body["autoStartHour"].is<uint16_t>() &&
+             body["autoEndHour"].is<uint16_t>()) {
+    const uint16_t startHour = body["autoStartHour"].as<uint16_t>();
+    const uint16_t endHour = body["autoEndHour"].as<uint16_t>();
+    if (startHour <= 23 && endHour <= 23 && startHour != endHour) {
+      scheduleRules[0] = {
+          static_cast<uint16_t>(endHour * 60),
+          static_cast<uint16_t>(startHour * 60),
+          LightMode::Off,
+          0,
+          false};
+      scheduleRuleCount = 1;
+      validRequest = true;
     }
-    portENTER_CRITICAL(&stateMux);
-    state.automaticOnDurationMinutes = duration;
-    portEXIT_CRITICAL(&stateMux);
-    Serial.printf("Automatic light on-duration set to %u minutes.\n",
-                  duration);
-    JsonDocument response;
-    fillStatusResponse(response);
-    sendJson(request, "200 OK", response);
-    return ESP_OK;
-  } else if (body.size() != 2 || !body["autoStartHour"].is<uint16_t>() ||
-             !body["autoEndHour"].is<uint16_t>()) {
+  }
+
+  if (!validRequest) {
     httpd_resp_set_status(request, "400 Bad Request");
     httpd_resp_set_type(request, "application/json");
     httpd_resp_sendstr(
         request,
-        "{\"error\":\"provide automaticOnDurationMinutes (1-1440) or autoStartHour and autoEndHour\"}");
+        "{\"error\":\"provide defaultRunOnDurationMinutes (0-1440), scheduleRules (up to 8 rules), or a supported legacy setting\"}");
     return ESP_OK;
   }
 
-  const uint16_t startHour = body["autoStartHour"].as<uint16_t>();
-  const uint16_t endHour = body["autoEndHour"].as<uint16_t>();
-  if (startHour > 23 || endHour > 23 || startHour == endHour) {
-    httpd_resp_set_status(request, "400 Bad Request");
-    httpd_resp_set_type(request, "application/json");
-    httpd_resp_sendstr(
-        request,
-        "{\"error\":\"hours must be 0..23 and start must differ from end\"}");
-    return ESP_OK;
-  }
-  const uint32_t packedWindow =
-      (static_cast<uint32_t>(startHour) << 8) | endHour;
-  const RuntimeState snapshot = getStateSnapshot();
-  if (!settingsStorageReady ||
-      ((snapshot.autoStartHour != startHour ||
-        snapshot.autoEndHour != endHour) &&
-       settingsStore.putUInt("window", packedWindow) != sizeof(packedWindow))) {
+  if (!persistAutomationSettings(defaultRunOnDurationMinutes, scheduleRules,
+                                 scheduleRuleCount)) {
     httpd_resp_set_status(request, "503 Service Unavailable");
     httpd_resp_set_type(request, "application/json");
-    httpd_resp_sendstr(request, "{\"error\":\"could not persist schedule\"}");
+    httpd_resp_sendstr(
+        request, "{\"error\":\"could_not_persist_actuator_settings\"}");
     return ESP_OK;
   }
 
   portENTER_CRITICAL(&stateMux);
-  state.autoStartHour = startHour;
-  state.autoEndHour = endHour;
+  state.defaultRunOnDurationMinutes = defaultRunOnDurationMinutes;
+  state.scheduleRuleCount = scheduleRuleCount;
+  for (uint8_t index = 0; index < scheduleRuleCount; ++index) {
+    state.scheduleRules[index] = scheduleRules[index];
+  }
+  state.hasAutomaticOffTime = false;
   portEXIT_CRITICAL(&stateMux);
-  Serial.printf("Automatic light window set to %02u:00-%02u:00.\n",
-                startHour, endHour);
+  Serial.printf(
+      "Actuator automation settings saved: %u default run-on minutes, %u "
+      "schedule rules.\n",
+      defaultRunOnDurationMinutes, scheduleRuleCount);
   JsonDocument response;
   fillStatusResponse(response);
   sendJson(request, "200 OK", response);
@@ -1155,9 +1609,10 @@ void startNetworkServices() {
 }
 
 void loadSettings() {
+  state.defaultRunOnDurationMinutes = DEFAULT_RUN_ON_DURATION_MINUTES;
   settingsStorageReady = settingsStore.begin(SETTINGS_NAMESPACE, false);
   if (!settingsStorageReady) {
-    Serial.println("Could not open NVS; default schedule will be used.");
+    Serial.println("Could not open NVS; default actuator settings will be used.");
     return;
   }
   const uint8_t storedMode =
@@ -1176,23 +1631,76 @@ void loadSettings() {
     state.lightMode = LightMode::Off;
   }
 
-  const uint32_t packedWindow = settingsStore.getUInt("window", (6U << 8) | 22U);
-  state.autoStartHour = (packedWindow >> 8) & 0xFF;
-  state.autoEndHour = packedWindow & 0xFF;
-  if (state.autoStartHour > 23 || state.autoEndHour > 23 ||
-      state.autoStartHour == state.autoEndHour) {
-    state.autoStartHour = 6;
-    state.autoEndHour = 22;
-    Serial.println("Stored schedule is invalid; using 06:00-22:00.");
-  }
-  state.automaticOnDurationMinutes = settingsStore.getUShort("autoOnMins", 1);
-  if (state.automaticOnDurationMinutes < MIN_TIMED_MINUTES ||
-      state.automaticOnDurationMinutes > MAX_TIMED_MINUTES) {
-    state.automaticOnDurationMinutes = 1;
-    Serial.println("Stored automatic on-duration is invalid; using 1 minute.");
-    if (settingsStore.putUShort("autoOnMins", 1) != sizeof(uint16_t)) {
-      Serial.println("Could not restore the default automatic on-duration.");
+  if (settingsStore.isKey(AUTOMATION_SETTINGS_KEY)) {
+    const String serialized =
+        settingsStore.getString(AUTOMATION_SETTINGS_KEY);
+    JsonDocument document;
+    const DeserializationError parseError =
+        deserializeJson(document, serialized);
+    uint8_t ruleCount = 0;
+    ScheduleRule rules[MAX_SCHEDULE_RULES] = {};
+    if (parseError == DeserializationError::Ok &&
+        document.is<JsonObjectConst>() &&
+        document.as<JsonObjectConst>().size() == 2 &&
+        document["defaultRunOnDurationMinutes"].is<uint16_t>() &&
+        document["defaultRunOnDurationMinutes"].as<uint16_t>() <=
+            MAX_RUN_ON_MINUTES &&
+        parseScheduleRules(document["scheduleRules"], rules, ruleCount)) {
+      state.defaultRunOnDurationMinutes =
+          document["defaultRunOnDurationMinutes"].as<uint16_t>();
+      state.scheduleRuleCount = ruleCount;
+      for (uint8_t index = 0; index < ruleCount; ++index) {
+        state.scheduleRules[index] = rules[index];
+      }
+    } else {
+      Serial.println(
+          "Stored actuator settings are invalid; forcing light mode OFF.");
+      state.lightMode = LightMode::Off;
+      persistedLightMode = LightMode::Off;
+      const uint8_t offMode = static_cast<uint8_t>(LightMode::Off);
+      if (settingsStore.putUChar("lightMode", offMode) != sizeof(offMode)) {
+        Serial.println("Could not force light mode OFF in NVS.");
+      }
     }
+    return;
+  }
+
+  uint16_t legacyRunOnDuration = settingsStore.getUShort(
+      "autoOnMins", DEFAULT_RUN_ON_DURATION_MINUTES);
+  if (legacyRunOnDuration < MIN_TIMED_MINUTES ||
+      legacyRunOnDuration > MAX_TIMED_MINUTES) {
+    legacyRunOnDuration = DEFAULT_RUN_ON_DURATION_MINUTES;
+    Serial.println("Stored automatic run-on time is invalid; using 1 minute.");
+  }
+  state.defaultRunOnDurationMinutes = legacyRunOnDuration;
+
+  const uint32_t packedWindow =
+      settingsStore.getUInt("window", (6U << 8) | 22U);
+  const uint16_t legacyStartHour = (packedWindow >> 8) & 0xFF;
+  const uint16_t legacyEndHour = packedWindow & 0xFF;
+  if (legacyStartHour <= 23 && legacyEndHour <= 23 &&
+      legacyStartHour != legacyEndHour) {
+    state.scheduleRules[0] = {
+        static_cast<uint16_t>(legacyEndHour * 60),
+        static_cast<uint16_t>(legacyStartHour * 60),
+        LightMode::Off,
+        0,
+        false};
+    state.scheduleRuleCount = 1;
+  } else {
+    Serial.println("Stored legacy schedule is invalid; using 06:00-22:00.");
+    state.scheduleRules[0] = {
+        22 * 60,
+        6 * 60,
+        LightMode::Off,
+        0,
+        false};
+    state.scheduleRuleCount = 1;
+  }
+  if (!persistAutomationSettings(state.defaultRunOnDurationMinutes,
+                                 state.scheduleRules,
+                                 state.scheduleRuleCount)) {
+    Serial.println("Could not migrate legacy actuator settings.");
   }
 }
 
@@ -1207,13 +1715,13 @@ void setup() {
   Serial.println();
   Serial.println("PWM is disabled; the M281 is controlled as an on/off output.");
 
+  state.radarDistanceGate = -1;
   loadSettings();
   Serial.printf("HomeNodes ESP32 radar light starting in mode %s.\n",
                 lightModeName(state.lightMode));
-  Serial.printf("Automatic window: %02u:00-%02u:00 Europe/Berlin.\n",
-                state.autoStartHour, state.autoEndHour);
-  Serial.printf("Automatic on-duration: %u minutes.\n",
-                state.automaticOnDurationMinutes);
+  Serial.printf("Default automatic run-on: %u minutes; %u schedule rules.\n",
+                state.defaultRunOnDurationMinutes,
+                state.scheduleRuleCount);
 
   Wire.begin(DHT20_SDA_PIN, DHT20_SCL_PIN);
   Serial.printf("DHT20 I2C pins: SDA GPIO %u, SCL GPIO %u.\n",

@@ -645,6 +645,60 @@ function formatActuatorValue(value) {
   return String(value.value ?? "—");
 }
 
+function formatEnumOption(option) {
+  if (option === "on") return "Ein";
+  if (option === "off") return "Aus";
+  if (option === "auto") return "Auto";
+  return option;
+}
+
+function createActuatorEnumButton(value) {
+  const options = Array.isArray(value.options)
+    ? value.options.filter((option) => typeof option === "string")
+    : [];
+  const button = createElement(
+    "button",
+    "action-button actuator-enum-button",
+    formatEnumOption(String(value.value ?? "—")),
+  );
+  const feedback = createElement("p", "value-settings-feedback");
+  button.type = "button";
+  button.disabled = value.missing || options.length < 2;
+  let currentValue = String(value.value ?? "");
+  button.setAttribute(
+    "aria-label",
+    `${value.valueLabel}: ${formatEnumOption(currentValue || "unbekannt")}. Zum Ändern klicken.`,
+  );
+  button.addEventListener("click", async () => {
+    const currentIndex = options.indexOf(currentValue);
+    const nextValue = options[(currentIndex + 1 + options.length) % options.length];
+    button.disabled = true;
+    feedback.textContent = "Wird gespeichert …";
+    feedback.classList.remove("is-error");
+    try {
+      await postJson(
+        `/api/v1/clients/${encodeURIComponent(value.clientId)}/actuators/` +
+          `${encodeURIComponent(value.actuatorId)}/settings/` +
+          encodeURIComponent(value.fieldId),
+        { value: nextValue },
+      );
+      currentValue = nextValue;
+      button.textContent = formatEnumOption(nextValue);
+      button.setAttribute(
+        "aria-label",
+        `${value.valueLabel}: ${formatEnumOption(nextValue)}. Zum Ändern klicken.`,
+      );
+      await refreshClient(value.clientId);
+    } catch (error) {
+      feedback.textContent = `Änderung fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return { button, feedback };
+}
+
 function createActuatorValueCard(value) {
   const card = createElement("article", "sensor-value-card actuator-value-card");
   card.style.gridColumn = "span 2";
@@ -657,7 +711,16 @@ function createActuatorValueCard(value) {
       "sensor-value-title",
       `${value.actuatorName} · ${value.valueLabel}`,
     ),
-    createElement("p", "sensor-value-reading", formatActuatorValue(value)),
+  );
+  if (value.valueType === "enum" && Array.isArray(value.options)) {
+    const control = createActuatorEnumButton(value);
+    card.append(control.button, control.feedback);
+  } else {
+    card.append(
+      createElement("p", "sensor-value-reading", formatActuatorValue(value)),
+    );
+  }
+  card.append(
     createElement(
       "p",
       "sensor-value-meta",
@@ -1040,6 +1103,85 @@ function createActuatorVisibilityRow(value) {
   return form;
 }
 
+function createActuatorSettingEditor(value) {
+  const form = createElement("form", "value-settings-row actuator-setting-editor");
+  const name = createElement("div", "value-settings-name", value.valueLabel);
+  const label = createElement("label", "", value.valueLabel);
+  let control;
+  let readValue;
+  if (value.valueType === "enum" && Array.isArray(value.options)) {
+    control = document.createElement("select");
+    control.required = true;
+    for (const option of value.options) {
+      if (typeof option !== "string") continue;
+      const optionElement = document.createElement("option");
+      optionElement.value = option;
+      optionElement.textContent = formatEnumOption(option);
+      control.append(optionElement);
+    }
+    control.value = String(value.value ?? "");
+    readValue = () => control.value;
+  } else if (["integer", "int"].includes(value.valueType)) {
+    control = document.createElement("input");
+    control.type = "number";
+    control.step = "1";
+    if (Number.isInteger(value.min)) control.min = String(value.min);
+    if (Number.isInteger(value.max)) control.max = String(value.max);
+    control.value = Number.isInteger(value.value) ? String(value.value) : "";
+    control.required = true;
+    readValue = () => control.valueAsNumber;
+  } else {
+    return null;
+  }
+  label.append(control);
+  name.append(
+    createElement(
+      "small",
+      "",
+      value.unit ? `${value.valueType} · ${value.unit}` : value.valueType,
+    ),
+  );
+  const submit = createElement("button", "secondary-button", "Speichern");
+  submit.type = "submit";
+  const feedback = createElement("p", "value-settings-feedback");
+  feedback.setAttribute("aria-live", "polite");
+  form.append(name, label, submit, feedback);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const nextValue = readValue();
+    if (
+      typeof nextValue === "number" &&
+      (!Number.isInteger(nextValue) ||
+        (Number.isInteger(value.min) && nextValue < value.min) ||
+        (Number.isInteger(value.max) && nextValue > value.max))
+    ) {
+      feedback.textContent = "Bitte einen gültigen Wert im erlaubten Bereich angeben.";
+      feedback.classList.add("is-error");
+      return;
+    }
+    submit.disabled = true;
+    feedback.textContent = "Einstellung wird am Client gespeichert …";
+    feedback.classList.remove("is-error");
+    try {
+      const result = await postJson(
+        `/api/v1/clients/${encodeURIComponent(value.clientId)}/actuators/` +
+          `${encodeURIComponent(value.actuatorId)}/settings/` +
+          encodeURIComponent(value.fieldId),
+        { value: nextValue },
+      );
+      feedback.textContent = result.message;
+      await refreshClient(value.clientId);
+      await loadValueSettings(value.clientId, false);
+    } catch (error) {
+      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
 function createScheduleRulesEditor(value) {
   const form = createElement("form", "schedule-rules-editor");
   form.append(
@@ -1284,6 +1426,9 @@ function renderActuatorSettings(values) {
       section.append(createActuatorVisibilityRow(value));
       if (value.fieldId === "scheduleRules" && value.valueType === "schedule") {
         section.append(createScheduleRulesEditor(value));
+      } else {
+        const editor = createActuatorSettingEditor(value);
+        if (editor) section.append(editor);
       }
     }
     actuatorSettingsList.append(section);

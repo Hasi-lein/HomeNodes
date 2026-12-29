@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 from device_client import (
     MdnsHTTPSConnection,
     read_client_status,
+    write_client_actuator_setting,
     write_client_schedule,
 )
 
@@ -248,6 +249,77 @@ class DeviceClientTests(unittest.TestCase):
                         rules,
                     )
                 connection_class.assert_not_called()
+
+    @patch("device_client.MdnsHTTPSConnection")
+    @patch("device_client.ssl.create_default_context")
+    def test_writes_enum_and_integer_actuator_settings_to_supported_endpoints(
+        self, _create_context, connection_class
+    ):
+        connection = connection_class.return_value
+        connection.getresponse.return_value = FakeResponse()
+
+        write_client_actuator_setting(
+            CLIENT_ID,
+            HOSTNAME,
+            443,
+            ["192.168.1.12"],
+            "/certs/client.pem",
+            "HomeNodes",
+            "api-password",
+            "mode",
+            "off",
+        )
+        write_client_actuator_setting(
+            CLIENT_ID,
+            HOSTNAME,
+            443,
+            ["192.168.1.12"],
+            "/certs/client.pem",
+            "HomeNodes",
+            "api-password",
+            "defaultRunOnDurationMinutes",
+            15,
+        )
+
+        self.assertEqual(
+            [
+                (call.args[0], call.args[1], call.kwargs["body"])
+                for call in connection.request.call_args_list
+            ],
+            [
+                ("POST", "/api/v1/light", b'{"mode":"off"}'),
+                (
+                    "POST",
+                    "/api/v1/settings",
+                    b'{"defaultRunOnDurationMinutes":15}',
+                ),
+            ],
+        )
+
+    def test_rejects_unsupported_or_out_of_range_actuator_settings(self):
+        for setting_id, value in (
+            ("mode", "standby"),
+            ("defaultRunOnDurationMinutes", True),
+            ("defaultRunOnDurationMinutes", 1441),
+            ("scheduleRules", []),
+        ):
+            with self.subTest(setting_id=setting_id, value=value):
+                with patch(
+                    "device_client.MdnsHTTPSConnection"
+                ) as connection_class:
+                    with self.assertRaises(ValueError):
+                        write_client_actuator_setting(
+                            CLIENT_ID,
+                            HOSTNAME,
+                            443,
+                            ["192.168.1.12"],
+                            "/certs/client.pem",
+                            "HomeNodes",
+                            "api-password",
+                            setting_id,
+                            value,
+                        )
+                    connection_class.assert_not_called()
 
 
 if __name__ == "__main__":

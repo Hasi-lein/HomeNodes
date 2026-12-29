@@ -322,6 +322,10 @@ h1 {
   overflow-wrap: anywhere;
 }
 
+.actuator-enum-button {
+  min-width: 120px;
+}
+
 .sensor-value-error,
 .sensor-value-meta {
   margin: 8px 0 0;
@@ -509,6 +513,10 @@ h1 {
 }
 
 .actuator-visibility-row {
+  grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1fr) auto;
+}
+
+.actuator-setting-editor {
   grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1fr) auto;
 }
 

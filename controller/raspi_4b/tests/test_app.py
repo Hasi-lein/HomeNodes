@@ -79,6 +79,7 @@ class ClientDashboardTests(unittest.TestCase):
         self.state_file = self.root / "data" / "controller-state.enc"
         self.status_requests = []
         self.schedule_requests = []
+        self.actuator_setting_requests = []
         self.app = self.make_app()
         self.client = self.app.test_client()
 
@@ -95,6 +96,7 @@ class ClientDashboardTests(unittest.TestCase):
             state_file=self.state_file,
             status_reader=self.read_status,
             schedule_writer=self.write_schedule,
+            actuator_setting_writer=self.write_actuator_setting,
         )
 
     def read_status(
@@ -158,6 +160,49 @@ class ClientDashboardTests(unittest.TestCase):
                             if setting["id"] == "scheduleRules"
                             else {}
                         ),
+                    }
+                    for setting in actuator["settings"]
+                ]
+            updated_actuators.append(updated_actuator)
+        updated["actuators"] = updated_actuators
+        return updated
+
+    def write_actuator_setting(
+        self,
+        client_id,
+        hostname,
+        port,
+        addresses,
+        certificate_path,
+        api_user,
+        api_password,
+        setting_id,
+        value,
+    ):
+        self.actuator_setting_requests.append(
+            (
+                client_id,
+                hostname,
+                port,
+                addresses,
+                certificate_path,
+                api_user,
+                api_password,
+                setting_id,
+                value,
+            )
+        )
+        store = self.app.extensions["credential_store"]
+        current = store.statuses()[client_id]["data"]
+        updated = dict(current)
+        updated_actuators = []
+        for actuator in current["actuators"]:
+            updated_actuator = dict(actuator)
+            if actuator["id"] == "ir-relay-env-light-relay":
+                updated_actuator["settings"] = [
+                    {
+                        **setting,
+                        **({"value": value} if setting["id"] == setting_id else {}),
                     }
                     for setting in actuator["settings"]
                 ]
@@ -837,6 +882,145 @@ class ClientDashboardTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_actuator_mode_and_default_run_on_duration_can_be_updated(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.certificate_directory.mkdir(parents=True)
+        certificate_path = self.certificate_directory / f"{CLIENT_ID}.pem"
+        certificate_path.write_bytes(CERTIFICATE_PEM)
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": API_PASSWORD,
+                "refreshIntervalSeconds": 90,
+            },
+        )
+        initial_status = {
+            **STATUS_RESPONSE,
+            "actuators": [
+                {
+                    "id": "ir-relay-env-light-relay",
+                    "name": "Lichtrelais",
+                    "settings": [
+                        {
+                            "id": "mode",
+                            "name": "Betriebsmodus",
+                            "type": "enum",
+                            "value": "auto",
+                            "options": ["on", "off", "auto"],
+                        },
+                        {
+                            "id": "defaultRunOnDurationMinutes",
+                            "name": "Standard-Nachlaufzeit",
+                            "type": "integer",
+                            "value": 4,
+                            "min": 0,
+                            "max": 1440,
+                            "unit": "min",
+                        },
+                    ],
+                }
+            ],
+        }
+        self.app.extensions["credential_store"].record_status(
+            CLIENT_ID,
+            initial_status,
+            None,
+            "2026-12-29T11:00:00+00:00",
+        )
+
+        mode_response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/settings/mode",
+            {"value": "off"},
+        )
+        duration_response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/settings/defaultRunOnDurationMinutes",
+            {"value": 12},
+        )
+
+        self.assertEqual(mode_response.status_code, 200)
+        self.assertEqual(duration_response.status_code, 200)
+        self.assertEqual(
+            self.actuator_setting_requests,
+            [
+                (
+                    CLIENT_ID,
+                    f"{CLIENT_ID}.local",
+                    443,
+                    ["192.168.1.12"],
+                    str(certificate_path),
+                    "KitchenClient",
+                    API_PASSWORD,
+                    "mode",
+                    "off",
+                ),
+                (
+                    CLIENT_ID,
+                    f"{CLIENT_ID}.local",
+                    443,
+                    ["192.168.1.12"],
+                    str(certificate_path),
+                    "KitchenClient",
+                    API_PASSWORD,
+                    "defaultRunOnDurationMinutes",
+                    12,
+                ),
+            ],
+        )
+        stored_settings = self.app.extensions["credential_store"].statuses()[
+            CLIENT_ID
+        ]["data"]["actuators"][0]["settings"]
+        self.assertEqual(stored_settings[0]["value"], "off")
+        self.assertEqual(stored_settings[1]["value"], 12)
+
+    def test_actuator_setting_updates_reject_invalid_values_without_device_write(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.app.extensions["credential_store"].record_status(
+            CLIENT_ID,
+            {
+                **STATUS_RESPONSE,
+                "actuators": [
+                    {
+                        "id": "ir-relay-env-light-relay",
+                        "settings": [
+                            {
+                                "id": "mode",
+                                "type": "enum",
+                                "value": "auto",
+                                "options": ["on", "off", "auto"],
+                            },
+                            {
+                                "id": "defaultRunOnDurationMinutes",
+                                "type": "integer",
+                                "value": 4,
+                                "min": 0,
+                                "max": 1440,
+                            },
+                        ],
+                    }
+                ],
+            },
+            None,
+            "2026-12-29T11:00:00+00:00",
+        )
+
+        invalid_mode = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/settings/mode",
+            {"value": "standby"},
+        )
+        invalid_duration = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/settings/defaultRunOnDurationMinutes",
+            {"value": 1441},
+        )
+
+        self.assertEqual(invalid_mode.status_code, 400)
+        self.assertEqual(invalid_duration.status_code, 400)
+        self.assertEqual(self.actuator_setting_requests, [])
 
     def test_schedule_rule_updates_reject_invalid_rules_without_calling_client(self):
         self.assertEqual(self.initialize().status_code, 200)

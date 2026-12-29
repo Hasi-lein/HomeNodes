@@ -31,10 +31,12 @@ from credential_store import (
     VALUE_WIDTH_OPTIONS,
 )
 from device_client import (
+    ActuatorSettingWriter,
     DeviceApiError,
     ScheduleWriter,
     read_client_status,
     validate_schedule_rules,
+    write_client_actuator_setting,
     write_client_schedule,
 )
 from status_service import ClientStatusService, StatusReader
@@ -57,6 +59,7 @@ def create_app(
     state_file: str | Path | None = None,
     status_reader: StatusReader = read_client_status,
     schedule_writer: ScheduleWriter = write_client_schedule,
+    actuator_setting_writer: ActuatorSettingWriter = write_client_actuator_setting,
 ) -> Flask:
     app = Flask(__name__)
     app.secret_key = secrets.token_bytes(32)
@@ -86,6 +89,7 @@ def create_app(
     app.extensions["credential_store"] = encrypted_state
     app.extensions["status_service"] = status_service
     app.extensions["schedule_writer"] = schedule_writer
+    app.extensions["actuator_setting_writer"] = actuator_setting_writer
     app.extensions["discovery_error"] = None
     app.extensions["unlock_token"] = None
     app.extensions["unlock_attempt_lock"] = threading.Lock()
@@ -469,6 +473,9 @@ def create_app(
                         "valueType": field.get("type", "unknown"),
                         "value": field.get("value"),
                         "options": field.get("options", []),
+                        "min": field.get("min"),
+                        "max": field.get("max"),
+                        "unit": field.get("unit"),
                         "missing": "value" not in field or field.get("value") is None,
                         "visibility": encrypted_state.actuator_visibility(
                             client_id,
@@ -892,6 +899,198 @@ def create_app(
                 }
             ), 500
         return jsonify({"message": "Zeitregeln am Client gespeichert."})
+
+    @app.post(
+        "/api/v1/clients/<client_id>/actuators/"
+        "<actuator_id>/settings/<setting_id>"
+    )
+    def update_actuator_setting(
+        client_id: str,
+        actuator_id: str,
+        setting_id: str,
+    ):
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        discovery_instance = app.extensions["mdns_discovery"]
+        discovered = (
+            discovery_instance.snapshot()
+            if discovery_instance is not None
+            else {}
+        )
+        if (
+            not CLIENT_ID_PATTERN.fullmatch(client_id)
+            or client_id not in discovered
+        ):
+            return jsonify({"error": "Unknown or currently undiscovered client"}), 404
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        if set(payload) != {"value"}:
+            return jsonify({"error": "Provide only value"}), 400
+
+        stored_status = encrypted_state.statuses().get(client_id)
+        status_data = (
+            stored_status.get("data")
+            if isinstance(stored_status, dict)
+            else None
+        )
+        actuators = (
+            status_data.get("actuators")
+            if isinstance(status_data, dict)
+            else None
+        )
+        setting = None
+        if isinstance(actuators, list):
+            for actuator in actuators:
+                if (
+                    not isinstance(actuator, dict)
+                    or actuator.get("id") != actuator_id
+                    or not isinstance(actuator.get("settings"), list)
+                ):
+                    continue
+                setting = next(
+                    (
+                        item
+                        for item in actuator["settings"]
+                        if isinstance(item, dict)
+                        and item.get("id") == setting_id
+                    ),
+                    None,
+                )
+                break
+        if setting is None:
+            return jsonify(
+                {"error": "Einstellung dieses Aktors wurde nicht gefunden"}
+            ), 409
+
+        value = payload["value"]
+        setting_type = setting.get("type")
+        if setting_id == "mode" and setting_type == "enum":
+            options = setting.get("options")
+            if (
+                not isinstance(options, list)
+                or not all(isinstance(option, str) for option in options)
+                or not isinstance(value, str)
+                or value not in options
+            ):
+                return jsonify({"error": "Ungültiger Betriebsmodus"}), 400
+        elif (
+            setting_id == "defaultRunOnDurationMinutes"
+            and setting_type in ("integer", "int")
+        ):
+            minimum = setting.get("min", 0)
+            maximum = setting.get("max", 1440)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or isinstance(minimum, bool)
+                or not isinstance(minimum, int)
+                or isinstance(maximum, bool)
+                or not isinstance(maximum, int)
+                or not minimum <= value <= maximum
+            ):
+                return jsonify({"error": "Ungültige Standard-Nachlaufzeit"}), 400
+        else:
+            return jsonify(
+                {"error": "Dieser Einstellungstyp kann nicht geändert werden"}
+            ), 409
+
+        encrypted_state.ensure_clients([client_id])
+        credentials = encrypted_state.client_credentials(client_id)
+        if credentials is None:
+            return jsonify(
+                {"error": "Client-API-Zugangsdaten sind nicht eingerichtet"}
+            ), 409
+        certificate_path = (
+            app.extensions["certificate_directory"] / f"{client_id}.pem"
+        )
+        if not certificate_path.is_file():
+            return jsonify(
+                {"error": "Client-Zertifikat ist nicht hinterlegt"}
+            ), 409
+        details = discovered[client_id]
+        hostname = details.get("hostname")
+        port = details.get("port")
+        addresses = details.get("addresses")
+        if (
+            not isinstance(hostname, str)
+            or isinstance(port, bool)
+            or not isinstance(port, int)
+            or not isinstance(addresses, list)
+            or not all(isinstance(address, str) for address in addresses)
+        ):
+            return jsonify({"error": "Ungültige mDNS-Dienstinformationen"}), 502
+        try:
+            updated_status = app.extensions["actuator_setting_writer"](
+                client_id,
+                hostname,
+                port,
+                addresses,
+                str(certificate_path),
+                credentials[0],
+                credentials[1],
+                setting_id,
+                value,
+            )
+        except (DeviceApiError, OSError, RuntimeError, ValueError) as error:
+            LOG.warning(
+                "Could not update actuator setting %s on %s: %s",
+                setting_id,
+                client_id,
+                error,
+            )
+            return jsonify(
+                {"error": f"Aktoreinstellung konnte nicht gespeichert werden: {error}"}
+            ), 502
+        updated_actuators = updated_status.get("actuators")
+        confirmed_value = False
+        if isinstance(updated_actuators, list):
+            for actuator in updated_actuators:
+                if (
+                    not isinstance(actuator, dict)
+                    or actuator.get("id") != actuator_id
+                    or not isinstance(actuator.get("settings"), list)
+                ):
+                    continue
+                if any(
+                    isinstance(item, dict)
+                    and item.get("id") == setting_id
+                    and item.get("value") == value
+                    for item in actuator["settings"]
+                ):
+                    confirmed_value = True
+                    break
+        if not confirmed_value:
+            LOG.warning(
+                "Client %s did not confirm actuator setting %s",
+                client_id,
+                setting_id,
+            )
+            return jsonify(
+                {"error": "Der Client hat die Aktoreinstellung nicht bestätigt."}
+            ), 502
+        try:
+            encrypted_state.update_status_data(
+                client_id,
+                updated_status,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            LOG.exception(
+                "Actuator setting changed on %s but controller state was not updated",
+                client_id,
+            )
+            return jsonify(
+                {
+                    "error": (
+                        "Einstellung wurde am Gerät gespeichert, aber der "
+                        f"Controller-Status konnte nicht aktualisiert werden: {error}"
+                    )
+                }
+            ), 500
+        return jsonify({"message": "Aktoreinstellung am Client gespeichert."})
 
     @app.post("/api/v1/clients/<client_id>/certificate")
     def upload_certificate(client_id: str):

@@ -14,12 +14,16 @@ the automatic time window.
 - `off` keeps the relay off, even when the radar detects presence.
 - `on` keeps the relay on until another mode is selected or the device reboots.
 - `timed` keeps it on for 1–1440 minutes, then switches to `auto`.
-- `auto` follows radar presence only inside the configured local-time window,
-  then keeps the light on for the configured run-on duration after presence
-  ends. The default window is 06:00–22:00 Europe/Berlin and the default run-on
-  duration is 1 minute.
-- The automatic window and run-on duration are stored in ESP32 NVS. The
-  `timed` countdown is not persisted.
+- In `auto`, the last matching schedule rule determines whether the relay is
+  `on`, `off`, or sensor-driven (`auto`). Rules are evaluated in array order,
+  so a later matching rule overrides an earlier one. Rules can cross midnight;
+  start times are inclusive and end times exclusive.
+- Outside matching rules, sensor-driven `auto` operation remains active. A
+  detected radar presence turns the relay on while the radar data is fresh.
+  When presence ends, the selected run-on duration starts. An `auto` rule may
+  override it; otherwise the default run-on duration of 1 minute is used.
+- The default run-on duration and up to eight schedule rules are stored in
+  ESP32 NVS. The `timed` countdown is not persisted.
 - In automatic mode, stale radar data fails off unless the controller is
   already in the configured run-on period after an explicit no-presence event.
 - DHT20 readings and radar presence changes are printed to the serial console.
@@ -89,13 +93,17 @@ Open `https://<CLIENT_ID>.local/` in a browser. The page uses the same HTTPS
 certificate and HTTP Basic Authentication as the API; trust the configured
 server certificate in the browser and sign in with the API credentials. The
 mobile-first interface refreshes status every five seconds and provides
-controls for all light modes, the timed duration, the automatic window and
-the automatic run-on duration.
+controls for all light modes, the timed duration, the default run-on duration,
+and up to eight ordered schedule rules. Rules have start/end times, an
+operating mode (`on`, `off`, `auto`) and an optional run-on override for `auto`.
 
 ### `GET /api/v1/status`
 
 Returns client health and advertised methods, local clock status, light mode,
-schedule, radar presence, DHT20 readings and physical relay status.
+radar presence, DHT20 readings and physical relay status. Sensor readings are
+grouped in each sensor's `values` array. The relay is returned in `actuators[]`
+with its current state and a `settings` array containing mode options, the
+default run-on duration, and the ordered schedule rules.
 
 ### `POST /api/v1/light`
 
@@ -112,24 +120,29 @@ if its countdown had not finished.
 
 ### `POST /api/v1/settings`
 
-Persistently set either the automatic window or the automatic run-on duration.
-The window uses whole hours from 0 to 23; its start and end hour must differ.
-Windows crossing midnight are supported. The run-on duration accepts 1–1440
-minutes and starts when radar presence ends; new presence resets it.
+Persistently set the default run-on duration and/or up to eight schedule rules.
+The default accepts 0–1440 minutes. Each rule has `startTime`, `endTime`, and
+`operatingMode`; an `auto` rule may optionally include
+`runOnDurationMinutes` (0–1440). Start and end must differ. Rules are checked
+in order, and the last matching rule wins. The previous window and duration
+fields remain accepted for compatibility.
 
 ```json
-{"autoStartHour":6,"autoEndHour":22}
-```
-
-```json
-{"automaticOnDurationMinutes":1}
+{
+  "defaultRunOnDurationMinutes": 1,
+  "scheduleRules": [
+    {"startTime":"06:00","endTime":"18:00","operatingMode":"auto"},
+    {"startTime":"18:00","endTime":"22:00","operatingMode":"on"},
+    {"startTime":"22:00","endTime":"06:00","operatingMode":"off"}
+  ]
+}
 ```
 
 Settings are written to NVS before they are applied. The API returns the
 current status document after successful changes. Invalid requests return
 HTTP 400; changes return HTTP 503 if NVS is unavailable or cannot be written.
-`GET /api/v1/status` reports the selected mode, automatic window and run-on
-duration.
+Older saved 06:00–22:00 windows are migrated to an equivalent `off` rule from
+22:00 until 06:00.
 
 ## Build, flash and monitor
 

@@ -2,9 +2,9 @@
 
 The first controller version discovers HomeNodes HTTPS services advertised
 over mDNS, displays their status response, and stores their public server
-certificates. Routine polling calls only `GET /api/v1/status`. The only
-user-initiated client write is the schedule editor's `POST /api/v1/settings`
-request containing `scheduleRules`.
+certificates. Routine polling calls only `GET /api/v1/status`. User-initiated
+writes are limited to actuator modes, default run-on durations, and schedule
+rules exposed by the client status API.
 
 API polling is locked after every container start. An operator must unlock the
 controller through the HTTPS dashboard before polling starts. API credentials
@@ -125,13 +125,18 @@ actuator values:
   shows them in the client card, while **Nur in Einstellungen** keeps them out
   of the card but available in the gear menu. This does not change actuator
   behavior on the ESP32.
+- Enum actuator settings use a select field in the settings menu. On the client
+  card, visible enum values such as the operating mode are shown as a button;
+  each click advances to the next advertised option and applies it to the ESP32.
+- The default run-on duration can be changed in the client settings. The
+  controller validates the advertised range and saves the value on that client.
 - If an actuator publishes a `scheduleRules` setting, its ordered rules can be
   edited in the same client settings. Saving sends only those rules to the
   client's HTTPS `POST /api/v1/settings` endpoint, with the client's
-  certificate and credentials verified. Other client write endpoints remain
-  unavailable from the controller. Rules are evaluated when the actuator's
-  main mode is `auto`. Per-rule run-on durations are optional and only apply
-  to `auto`; the client's default run-on duration is left unchanged.
+  certificate and credentials verified. Mode and default run-on changes use
+  the client's existing authenticated HTTPS API. Rules are evaluated when the
+  actuator's main mode is `auto`. Per-rule run-on durations are optional and
+  only apply to `auto`.
 
 Settings and histories are encrypted in `data/controller-state.enc`.
 Collection starts on the next successful status response after selecting
