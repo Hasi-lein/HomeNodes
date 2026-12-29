@@ -4,14 +4,23 @@ import base64
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import ssl
-from typing import Sequence
+from typing import Callable, Sequence
 
 from client_discovery import CLIENT_ID_PATTERN
 
 
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_SCHEDULE_RULES = 8
+MAX_RUN_ON_MINUTES = 1440
+TIME_OF_DAY_PATTERN = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+
+ScheduleWriter = Callable[
+    [str, str, int, list[str], str, str, str, object],
+    dict[str, object],
+]
 
 
 class DeviceApiError(RuntimeError):
@@ -54,6 +63,121 @@ def read_client_status(
     api_password: str,
     timeout_seconds: float = 6.0,
 ) -> dict[str, object]:
+    return _request_client_json(
+        client_id,
+        hostname,
+        port,
+        addresses,
+        certificate_path,
+        api_user,
+        api_password,
+        "GET",
+        "/api/v1/status",
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def write_client_schedule(
+    client_id: str,
+    hostname: str,
+    port: int,
+    addresses: Sequence[str],
+    certificate_path: str,
+    api_user: str,
+    api_password: str,
+    schedule_rules: object,
+    timeout_seconds: float = 6.0,
+) -> dict[str, object]:
+    rules = validate_schedule_rules(schedule_rules)
+    body = json.dumps(
+        {"scheduleRules": rules},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return _request_client_json(
+        client_id,
+        hostname,
+        port,
+        addresses,
+        certificate_path,
+        api_user,
+        api_password,
+        "POST",
+        "/api/v1/settings",
+        body=body,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def validate_schedule_rules(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list) or len(value) > MAX_SCHEDULE_RULES:
+        raise ValueError("Zeitregeln müssen eine Liste mit höchstens 8 Einträgen sein")
+    rules: list[dict[str, object]] = []
+    for rule in value:
+        if not isinstance(rule, dict):
+            raise ValueError("Jede Zeitregel muss ein Objekt sein")
+        allowed_fields = {
+            "startTime",
+            "endTime",
+            "operatingMode",
+            "runOnDurationMinutes",
+        }
+        required_fields = {"startTime", "endTime", "operatingMode"}
+        if (
+            not required_fields.issubset(rule)
+            or not set(rule).issubset(allowed_fields)
+        ):
+            raise ValueError("Zeitregel enthält ungültige Felder")
+        start_time = rule["startTime"]
+        end_time = rule["endTime"]
+        operating_mode = rule["operatingMode"]
+        if (
+            not isinstance(start_time, str)
+            or not TIME_OF_DAY_PATTERN.fullmatch(start_time)
+            or not isinstance(end_time, str)
+            or not TIME_OF_DAY_PATTERN.fullmatch(end_time)
+            or start_time == end_time
+            or operating_mode not in ("on", "off", "auto")
+        ):
+            raise ValueError("Zeitregel enthält ungültige Uhrzeiten oder Betriebsart")
+        normalized: dict[str, object] = {
+            "startTime": start_time,
+            "endTime": end_time,
+            "operatingMode": operating_mode,
+        }
+        if "runOnDurationMinutes" in rule:
+            duration = rule["runOnDurationMinutes"]
+            if (
+                operating_mode != "auto"
+                or isinstance(duration, bool)
+                or not isinstance(duration, int)
+                or not 0 <= duration <= MAX_RUN_ON_MINUTES
+            ):
+                raise ValueError("Zeitregel-Nachlaufzeit ist ungültig")
+            normalized["runOnDurationMinutes"] = duration
+        rules.append(normalized)
+    return rules
+
+
+def _request_client_json(
+    client_id: str,
+    hostname: str,
+    port: int,
+    addresses: Sequence[str],
+    certificate_path: str,
+    api_user: str,
+    api_password: str,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    timeout_seconds: float = 6.0,
+) -> dict[str, object]:
+    if (method, path) not in {
+        ("GET", "/api/v1/status"),
+        ("POST", "/api/v1/settings"),
+    }:
+        raise ValueError("Unsupported client API operation")
     if (
         not CLIENT_ID_PATTERN.fullmatch(client_id)
         or hostname != f"{client_id}.local"
@@ -85,7 +209,17 @@ def read_client_status(
             context=context,
         )
         try:
-            connection.request("GET", "/api/v1/status", headers=headers)
+            request_headers = dict(headers)
+            if body is not None:
+                request_headers["Content-Type"] = "application/json"
+                connection.request(
+                    method,
+                    path,
+                    body=body,
+                    headers=request_headers,
+                )
+            else:
+                connection.request(method, path, headers=request_headers)
             response = connection.getresponse()
             status_code = response.status
             response_body = response.read(MAX_RESPONSE_BYTES + 1)
@@ -96,9 +230,9 @@ def read_client_status(
             connection.close()
 
         if len(response_body) > MAX_RESPONSE_BYTES:
-            raise DeviceApiError("Client status response exceeds 64 KiB")
+            raise DeviceApiError("Client API response exceeds 64 KiB")
         if not 200 <= status_code < 300:
-            raise DeviceApiError(f"Client returned HTTP {status_code}")
+            raise DeviceApiError(f"Client API returned HTTP {status_code}")
         try:
             payload = json.loads(
                 response_body,
@@ -107,11 +241,11 @@ def read_client_status(
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             raise DeviceApiError("Client returned invalid JSON") from error
         if not isinstance(payload, dict):
-            raise DeviceApiError("Client status response must be a JSON object")
+            raise DeviceApiError("Client API response must be a JSON object")
         return payload
 
     raise DeviceApiError(
-        f"Could not connect to {hostname} at any discovered IPv4 address: "
+        f"Could not reach {hostname} at any discovered IPv4 address: "
         f"{last_connection_error}"
     ) from last_connection_error
 

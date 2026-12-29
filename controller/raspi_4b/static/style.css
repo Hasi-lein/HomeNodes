@@ -512,6 +512,77 @@ h1 {
   grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1fr) auto;
 }
 
+.schedule-rules-editor {
+  display: grid;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid #edf1ee;
+}
+
+.schedule-rules-editor h4 {
+  margin: 0;
+}
+
+.schedule-rule-list {
+  display: grid;
+  gap: 12px;
+}
+
+.schedule-rule-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+}
+
+.schedule-rule-row legend {
+  padding: 0 6px;
+  color: #52645a;
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+
+.schedule-rule-row label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: #52645a;
+  font-size: 0.76rem;
+  font-weight: 650;
+}
+
+.schedule-rule-row input,
+.schedule-rule-row select {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 7px;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
+.schedule-rule-row [hidden] {
+  display: none;
+}
+
+.schedule-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.schedule-rule-actions button {
+  min-height: 40px;
+  padding: 7px;
+}
+
 .value-settings-name {
   overflow-wrap: anywhere;
   font-weight: 650;
@@ -617,6 +688,10 @@ h1 {
   .value-settings-row button,
   .value-settings-feedback {
     grid-column: 1 / -1;
+  }
+
+  .schedule-rule-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .value-settings-header {

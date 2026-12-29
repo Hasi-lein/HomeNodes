@@ -1040,6 +1040,221 @@ function createActuatorVisibilityRow(value) {
   return form;
 }
 
+function createScheduleRulesEditor(value) {
+  const form = createElement("form", "schedule-rules-editor");
+  form.append(
+    createElement("h4", "", "Zeitregeln"),
+    createElement(
+      "p",
+      "value-settings-group-title",
+      "Wird im Hauptmodus Auto ausgewertet. Zeiten in Europe/Berlin; bei Überschneidungen gewinnt die letzte passende Regel. Auto-Regeln können die Standard-Nachlaufzeit überschreiben.",
+    ),
+  );
+  const rulesList = createElement("div", "schedule-rule-list");
+  const initialRules = Array.isArray(value.value) ? value.value : [];
+  const addRuleButton = createElement(
+    "button",
+    "secondary-button",
+    "Zeitregel hinzufügen",
+  );
+  addRuleButton.type = "button";
+  const feedback = createElement("p", "value-settings-feedback");
+  feedback.setAttribute("aria-live", "polite");
+  const submit = createElement(
+    "button",
+    "primary-button",
+    "Zeitregeln speichern",
+  );
+  submit.type = "submit";
+
+  const updateAddButton = () => {
+    [...rulesList.children].forEach((row, index) => {
+      const legend = row.querySelector("legend");
+      legend.textContent = `Zeitregel ${index + 1}`;
+      row.querySelector('[data-action="move-up"]').disabled = index === 0;
+      row.querySelector('[data-action="move-down"]').disabled =
+        index === rulesList.children.length - 1;
+    });
+    addRuleButton.disabled = rulesList.children.length >= 8;
+  };
+  const appendRule = (rule = {}) => {
+    const row = document.createElement("fieldset");
+    row.className = "schedule-rule-row";
+    row.append(
+      createElement(
+        "legend",
+        "",
+        `Zeitregel ${rulesList.children.length + 1}`,
+      ),
+    );
+
+    const startLabel = createElement("label", "", "Von");
+    const startTime = document.createElement("input");
+    startTime.type = "time";
+    startTime.required = true;
+    startTime.dataset.field = "startTime";
+    startTime.value = typeof rule.startTime === "string" ? rule.startTime : "";
+    startLabel.append(startTime);
+
+    const endLabel = createElement("label", "", "Bis");
+    const endTime = document.createElement("input");
+    endTime.type = "time";
+    endTime.required = true;
+    endTime.dataset.field = "endTime";
+    endTime.value = typeof rule.endTime === "string" ? rule.endTime : "";
+    endLabel.append(endTime);
+
+    const modeLabel = createElement("label", "", "Betriebsmodus");
+    const mode = document.createElement("select");
+    mode.dataset.field = "operatingMode";
+    for (const option of [
+      { value: "on", label: "Ein" },
+      { value: "off", label: "Aus" },
+      { value: "auto", label: "Auto (Sensor)" },
+    ]) {
+      const optionElement = document.createElement("option");
+      optionElement.value = option.value;
+      optionElement.textContent = option.label;
+      mode.append(optionElement);
+    }
+    mode.value = ["on", "off", "auto"].includes(rule.operatingMode)
+      ? rule.operatingMode
+      : "auto";
+    modeLabel.append(mode);
+
+    const durationLabel = createElement(
+      "label",
+      "schedule-rule-duration",
+      "Nachlaufzeit (Minuten, optional)",
+    );
+    const duration = document.createElement("input");
+    duration.type = "number";
+    duration.min = 0;
+    duration.max = 1440;
+    duration.step = 1;
+    duration.dataset.field = "runOnDurationMinutes";
+    duration.value = Number.isInteger(rule.runOnDurationMinutes)
+      ? String(rule.runOnDurationMinutes)
+      : "";
+    durationLabel.append(duration);
+    const updateDurationVisibility = () => {
+      durationLabel.hidden = mode.value !== "auto";
+    };
+    mode.addEventListener("change", updateDurationVisibility);
+    updateDurationVisibility();
+
+    const removeButton = createElement(
+      "button",
+      "secondary-button",
+      "Entfernen",
+    );
+    removeButton.type = "button";
+    removeButton.addEventListener("click", () => {
+      row.remove();
+      updateAddButton();
+    });
+    const moveRule = (offset) => {
+      const rows = [...rulesList.children];
+      const index = rows.indexOf(row);
+      const target = rows[index + offset];
+      if (!target) return;
+      if (offset < 0) {
+        rulesList.insertBefore(row, target);
+      } else {
+        rulesList.insertBefore(target, row);
+      }
+      updateAddButton();
+    };
+    const moveUpButton = createElement("button", "secondary-button", "↑");
+    moveUpButton.type = "button";
+    moveUpButton.title = "Regel nach oben verschieben";
+    moveUpButton.setAttribute("aria-label", moveUpButton.title);
+    moveUpButton.dataset.action = "move-up";
+    moveUpButton.addEventListener("click", () => moveRule(-1));
+    const moveDownButton = createElement("button", "secondary-button", "↓");
+    moveDownButton.type = "button";
+    moveDownButton.title = "Regel nach unten verschieben";
+    moveDownButton.setAttribute("aria-label", moveDownButton.title);
+    moveDownButton.dataset.action = "move-down";
+    moveDownButton.addEventListener("click", () => moveRule(1));
+    const actions = createElement("div", "schedule-rule-actions");
+    actions.append(moveUpButton, moveDownButton, removeButton);
+    row.append(
+      startLabel,
+      endLabel,
+      modeLabel,
+      durationLabel,
+      actions,
+    );
+    rulesList.append(row);
+    updateAddButton();
+  };
+
+  for (const rule of initialRules) {
+    appendRule(rule && typeof rule === "object" ? rule : {});
+  }
+  addRuleButton.addEventListener("click", () => {
+    appendRule({ operatingMode: "auto" });
+  });
+  form.append(rulesList, addRuleButton, submit, feedback);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const scheduleRules = [
+      ...rulesList.querySelectorAll(".schedule-rule-row"),
+    ].map((row) => {
+      const rule = {
+        startTime: row.querySelector('[data-field="startTime"]').value,
+        endTime: row.querySelector('[data-field="endTime"]').value,
+        operatingMode: row.querySelector('[data-field="operatingMode"]').value,
+      };
+      const duration = row.querySelector(
+        '[data-field="runOnDurationMinutes"]',
+      ).value;
+      if (rule.operatingMode === "auto" && duration !== "") {
+        rule.runOnDurationMinutes = Number(duration);
+      }
+      return rule;
+    });
+    if (
+      scheduleRules.length > 8 ||
+      scheduleRules.some(
+        (rule) =>
+          !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rule.startTime) ||
+          !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rule.endTime) ||
+          rule.startTime === rule.endTime ||
+          (rule.runOnDurationMinutes !== undefined &&
+            (!Number.isInteger(rule.runOnDurationMinutes) ||
+              rule.runOnDurationMinutes < 0 ||
+              rule.runOnDurationMinutes > 1440)),
+      )
+    ) {
+      feedback.textContent =
+        "Bitte höchstens acht gültige Zeitregeln und Nachlaufzeiten von 0 bis 1440 Minuten angeben.";
+      feedback.classList.add("is-error");
+      return;
+    }
+    submit.disabled = true;
+    feedback.textContent = "Zeitregeln werden am Client gespeichert …";
+    feedback.classList.remove("is-error");
+    try {
+      const clientPath = `/api/v1/clients/${encodeURIComponent(value.clientId)}`;
+      const actuatorPath =
+        `${clientPath}/actuators/${encodeURIComponent(value.actuatorId)}` +
+        "/schedule-rules";
+      const result = await postJson(actuatorPath, { scheduleRules });
+      feedback.textContent = result.message;
+      await refreshClient(value.clientId);
+      await loadValueSettings(value.clientId, false);
+    } catch (error) {
+      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
 function renderActuatorSettings(values) {
   actuatorSettingsList.replaceChildren();
   if (values.length === 0) {
@@ -1067,6 +1282,9 @@ function renderActuatorSettings(values) {
     section.append(createElement("h3", "", group.name));
     for (const value of group.values) {
       section.append(createActuatorVisibilityRow(value));
+      if (value.fieldId === "scheduleRules" && value.valueType === "schedule") {
+        section.append(createScheduleRulesEditor(value));
+      }
     }
     actuatorSettingsList.append(section);
   }

@@ -78,6 +78,7 @@ class ClientDashboardTests(unittest.TestCase):
         self.certificate_directory = self.root / "clients"
         self.state_file = self.root / "data" / "controller-state.enc"
         self.status_requests = []
+        self.schedule_requests = []
         self.app = self.make_app()
         self.client = self.app.test_client()
 
@@ -93,6 +94,7 @@ class ClientDashboardTests(unittest.TestCase):
             certificate_directory=self.certificate_directory,
             state_file=self.state_file,
             status_reader=self.read_status,
+            schedule_writer=self.write_schedule,
         )
 
     def read_status(
@@ -117,6 +119,51 @@ class ClientDashboardTests(unittest.TestCase):
             )
         )
         return STATUS_RESPONSE
+
+    def write_schedule(
+        self,
+        client_id,
+        hostname,
+        port,
+        addresses,
+        certificate_path,
+        api_user,
+        api_password,
+        schedule_rules,
+    ):
+        self.schedule_requests.append(
+            (
+                client_id,
+                hostname,
+                port,
+                addresses,
+                certificate_path,
+                api_user,
+                api_password,
+                schedule_rules,
+            )
+        )
+        store = self.app.extensions["credential_store"]
+        current = store.statuses()[client_id]["data"]
+        updated = dict(current)
+        updated_actuators = []
+        for actuator in current["actuators"]:
+            updated_actuator = dict(actuator)
+            if actuator["id"] == "ir-relay-env-light-relay":
+                updated_actuator["settings"] = [
+                    {
+                        **setting,
+                        **(
+                            {"value": schedule_rules}
+                            if setting["id"] == "scheduleRules"
+                            else {}
+                        ),
+                    }
+                    for setting in actuator["settings"]
+                ]
+            updated_actuators.append(updated_actuator)
+        updated["actuators"] = updated_actuators
+        return updated
 
     def post_json(self, path, payload, origin="https://localhost"):
         return self.client.post(
@@ -697,6 +744,152 @@ class ClientDashboardTests(unittest.TestCase):
             if value["fieldId"] == "scheduleRules"
         )
         self.assertEqual(updated_rules["visibility"], "settingsOnly")
+
+    def test_schedule_rules_can_be_updated_through_the_clients_settings(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.certificate_directory.mkdir(parents=True)
+        certificate_path = self.certificate_directory / f"{CLIENT_ID}.pem"
+        certificate_path.write_bytes(CERTIFICATE_PEM)
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": API_PASSWORD,
+                "refreshIntervalSeconds": 90,
+            },
+        )
+        initial_status = {
+            **STATUS_RESPONSE,
+            "actuators": [
+                {
+                    "id": "ir-relay-env-light-relay",
+                    "name": "Lichtrelais",
+                    "type": "relay",
+                    "state": {"type": "bool", "value": False},
+                    "settings": [
+                        {
+                            "id": "defaultRunOnDurationMinutes",
+                            "name": "Standard-Nachlaufzeit",
+                            "type": "integer",
+                            "value": 4,
+                        },
+                        {
+                            "id": "scheduleRules",
+                            "name": "Zeitregeln",
+                            "type": "schedule",
+                            "value": [],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.app.extensions["credential_store"].record_status(
+            CLIENT_ID,
+            initial_status,
+            None,
+            "2026-12-29T11:00:00+00:00",
+        )
+        schedule_rules = [
+            {
+                "startTime": "18:00",
+                "endTime": "22:00",
+                "operatingMode": "off",
+            },
+            {
+                "startTime": "19:00",
+                "endTime": "19:30",
+                "operatingMode": "auto",
+                "runOnDurationMinutes": 2,
+            },
+        ]
+
+        response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/schedule-rules",
+            {"scheduleRules": schedule_rules},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.schedule_requests[0],
+            (
+                CLIENT_ID,
+                f"{CLIENT_ID}.local",
+                443,
+                ["192.168.1.12"],
+                str(certificate_path),
+                "KitchenClient",
+                API_PASSWORD,
+                schedule_rules,
+            ),
+        )
+        stored_status = self.app.extensions["credential_store"].statuses()[
+            CLIENT_ID
+        ]["data"]
+        settings = stored_status["actuators"][0]["settings"]
+        self.assertEqual(settings[0]["value"], 4)
+        self.assertEqual(settings[1]["value"], schedule_rules)
+        self.assertEqual(
+            self.app.extensions["credential_store"].value_history(
+                CLIENT_ID,
+                "ir-relay-env-climate",
+                "Luftfeuchtigkeit",
+            ),
+            [],
+        )
+
+    def test_schedule_rule_updates_reject_invalid_rules_without_calling_client(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        self.certificate_directory.mkdir(parents=True)
+        (self.certificate_directory / f"{CLIENT_ID}.pem").write_bytes(
+            CERTIFICATE_PEM
+        )
+        self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/settings",
+            {
+                "apiUser": "KitchenClient",
+                "apiPassword": API_PASSWORD,
+                "refreshIntervalSeconds": 90,
+            },
+        )
+        self.app.extensions["credential_store"].record_status(
+            CLIENT_ID,
+            {
+                **STATUS_RESPONSE,
+                "actuators": [
+                    {
+                        "id": "ir-relay-env-light-relay",
+                        "settings": [
+                            {
+                                "id": "scheduleRules",
+                                "type": "schedule",
+                                "value": [],
+                            }
+                        ],
+                    }
+                ],
+            },
+            None,
+            "2026-12-29T11:00:00+00:00",
+        )
+
+        response = self.post_json(
+            f"/api/v1/clients/{CLIENT_ID}/actuators/"
+            "ir-relay-env-light-relay/schedule-rules",
+            {
+                "scheduleRules": [
+                    {
+                        "startTime": "19:00",
+                        "endTime": "20:00",
+                        "operatingMode": "off",
+                        "runOnDurationMinutes": 5,
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.schedule_requests, [])
 
     def test_lock_stops_polling_and_invalidates_session(self):
         self.assertEqual(self.initialize().status_code, 200)

@@ -501,6 +501,26 @@ class EncryptedStateStore:
             self._persist_state(updated_state)
             self._state = updated_state
 
+    def update_status_data(
+        self,
+        client_id: str,
+        data: dict[str, Any],
+        sampled_at: str,
+    ) -> None:
+        with self._lock:
+            state = self._require_state()
+            updated_state = dict(state)
+            statuses = dict(state["statuses"])
+            statuses[client_id] = {
+                "lastAttemptAt": sampled_at,
+                "lastError": None,
+                "data": data,
+                "lastSuccessAt": sampled_at,
+            }
+            updated_state["statuses"] = statuses
+            self._persist_state(updated_state)
+            self._state = updated_state
+
     @staticmethod
     def _record_value_history(
         state: dict[str, Any],

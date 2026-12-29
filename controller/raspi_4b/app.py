@@ -9,6 +9,7 @@ import ssl
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -29,7 +30,13 @@ from credential_store import (
     MIN_PASSPHRASE_LENGTH,
     VALUE_WIDTH_OPTIONS,
 )
-from device_client import read_client_status
+from device_client import (
+    DeviceApiError,
+    ScheduleWriter,
+    read_client_status,
+    validate_schedule_rules,
+    write_client_schedule,
+)
 from status_service import ClientStatusService, StatusReader
 
 
@@ -49,6 +56,7 @@ def create_app(
     certificate_directory: str | Path | None = None,
     state_file: str | Path | None = None,
     status_reader: StatusReader = read_client_status,
+    schedule_writer: ScheduleWriter = write_client_schedule,
 ) -> Flask:
     app = Flask(__name__)
     app.secret_key = secrets.token_bytes(32)
@@ -77,6 +85,7 @@ def create_app(
     app.extensions["certificate_directory"] = certificate_path
     app.extensions["credential_store"] = encrypted_state
     app.extensions["status_service"] = status_service
+    app.extensions["schedule_writer"] = schedule_writer
     app.extensions["discovery_error"] = None
     app.extensions["unlock_token"] = None
     app.extensions["unlock_attempt_lock"] = threading.Lock()
@@ -721,6 +730,168 @@ def create_app(
         return jsonify(
             {"message": "Aktor-Anzeigeeinstellung gespeichert."}
         )
+
+    @app.post(
+        "/api/v1/clients/<client_id>/actuators/<actuator_id>/schedule-rules"
+    )
+    def update_schedule_rules(client_id: str, actuator_id: str):
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        discovery_instance = app.extensions["mdns_discovery"]
+        discovered = (
+            discovery_instance.snapshot()
+            if discovery_instance is not None
+            else {}
+        )
+        if (
+            not CLIENT_ID_PATTERN.fullmatch(client_id)
+            or client_id not in discovered
+        ):
+            return jsonify({"error": "Unknown or currently undiscovered client"}), 404
+        if not isinstance(actuator_id, str) or not actuator_id:
+            return jsonify({"error": "Invalid actuator ID"}), 400
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        if set(payload) != {"scheduleRules"}:
+            return jsonify({"error": "Provide only scheduleRules"}), 400
+        try:
+            schedule_rules = validate_schedule_rules(payload["scheduleRules"])
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
+
+        encrypted_state.ensure_clients([client_id])
+        credentials = encrypted_state.client_credentials(client_id)
+        if credentials is None:
+            return jsonify(
+                {"error": "Client-API-Zugangsdaten sind nicht eingerichtet"}
+            ), 409
+        certificate_path = (
+            app.extensions["certificate_directory"] / f"{client_id}.pem"
+        )
+        if not certificate_path.is_file():
+            return jsonify(
+                {"error": "Client-Zertifikat ist nicht hinterlegt"}
+            ), 409
+        stored_status = encrypted_state.statuses().get(client_id)
+        status_data = (
+            stored_status.get("data")
+            if isinstance(stored_status, dict)
+            else None
+        )
+        actuators = (
+            status_data.get("actuators")
+            if isinstance(status_data, dict)
+            else None
+        )
+        has_schedule_setting = False
+        if isinstance(actuators, list):
+            for actuator in actuators:
+                if (
+                    not isinstance(actuator, dict)
+                    or actuator.get("id") != actuator_id
+                    or not isinstance(actuator.get("settings"), list)
+                ):
+                    continue
+                if any(
+                    isinstance(setting, dict)
+                    and setting.get("id") == "scheduleRules"
+                    and setting.get("type") == "schedule"
+                    for setting in actuator["settings"]
+                ):
+                    has_schedule_setting = True
+                    break
+        if not has_schedule_setting:
+            return jsonify(
+                {"error": "Client bietet für diesen Aktor keine Zeitregeln an"}
+            ), 409
+
+        details = discovered[client_id]
+        hostname = details.get("hostname")
+        port = details.get("port")
+        addresses = details.get("addresses")
+        if (
+            not isinstance(hostname, str)
+            or isinstance(port, bool)
+            or not isinstance(port, int)
+            or not isinstance(addresses, list)
+            or not all(isinstance(address, str) for address in addresses)
+        ):
+            return jsonify({"error": "Ungültige mDNS-Dienstinformationen"}), 502
+        try:
+            updated_status = app.extensions["schedule_writer"](
+                client_id,
+                hostname,
+                port,
+                addresses,
+                str(certificate_path),
+                credentials[0],
+                credentials[1],
+                schedule_rules,
+            )
+        except (DeviceApiError, OSError, RuntimeError, ValueError) as error:
+            LOG.warning(
+                "Could not update schedule rules on %s: %s",
+                client_id,
+                error,
+            )
+            return jsonify(
+                {"error": f"Zeitregeln konnten nicht gespeichert werden: {error}"}
+            ), 502
+        updated_actuators = updated_status.get("actuators")
+        confirmed_schedule = False
+        if isinstance(updated_actuators, list):
+            for actuator in updated_actuators:
+                if (
+                    not isinstance(actuator, dict)
+                    or actuator.get("id") != actuator_id
+                    or not isinstance(actuator.get("settings"), list)
+                ):
+                    continue
+                if any(
+                    isinstance(setting, dict)
+                    and setting.get("id") == "scheduleRules"
+                    and setting.get("type") == "schedule"
+                    and setting.get("value") == schedule_rules
+                    for setting in actuator["settings"]
+                ):
+                    confirmed_schedule = True
+                    break
+        if not confirmed_schedule:
+            LOG.warning(
+                "Client %s did not confirm the requested schedule rules",
+                client_id,
+            )
+            return jsonify(
+                {
+                    "error": (
+                        "Der Client hat die gespeicherten Zeitregeln nicht "
+                        "bestätigt."
+                    )
+                }
+            ), 502
+        try:
+            encrypted_state.update_status_data(
+                client_id,
+                updated_status,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            LOG.exception(
+                "Device schedule changed on %s but controller state was not updated",
+                client_id,
+            )
+            return jsonify(
+                {
+                    "error": (
+                        "Zeitregeln wurden am Gerät gespeichert, aber der "
+                        f"Controller-Status konnte nicht aktualisiert werden: {error}"
+                    )
+                }
+            ), 500
+        return jsonify({"message": "Zeitregeln am Client gespeichert."})
 
     @app.post("/api/v1/clients/<client_id>/certificate")
     def upload_certificate(client_id: str):
