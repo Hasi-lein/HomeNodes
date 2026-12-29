@@ -508,6 +508,10 @@ h1 {
   border-top: 1px solid #edf1ee;
 }
 
+.actuator-visibility-row {
+  grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1fr) auto;
+}
+
 .value-settings-name {
   overflow-wrap: anywhere;
   font-weight: 650;

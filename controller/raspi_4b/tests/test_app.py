@@ -609,6 +609,95 @@ class ClientDashboardTests(unittest.TestCase):
         self.assertEqual(table_temperature["visibility"], "table")
         self.assertEqual(len(table_temperature["history"]), 1)
 
+    def test_actuator_values_and_visibility_are_exposed_per_client(self):
+        self.assertEqual(self.initialize().status_code, 200)
+        store = self.app.extensions["credential_store"]
+        actuator_response = {
+            **STATUS_RESPONSE,
+            "actuators": [
+                {
+                    "id": "ir-relay-env-light-relay",
+                    "name": "Lichtrelais",
+                    "type": "relay",
+                    "state": {"type": "bool", "value": True},
+                    "settings": [
+                        {
+                            "id": "mode",
+                            "name": "Betriebsmodus",
+                            "type": "enum",
+                            "value": "auto",
+                            "options": ["on", "off", "auto"],
+                        },
+                        {
+                            "id": "scheduleRules",
+                            "name": "Zeitregeln",
+                            "type": "schedule",
+                            "value": [
+                                {
+                                    "startTime": "18:00",
+                                    "endTime": "22:00",
+                                    "operatingMode": "off",
+                                },
+                                {
+                                    "startTime": "19:00",
+                                    "endTime": "19:30",
+                                    "operatingMode": "auto",
+                                    "runOnDurationMinutes": 2,
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        store.record_status(
+            CLIENT_ID,
+            actuator_response,
+            None,
+            "2026-12-29T11:00:00+00:00",
+        )
+
+        detail = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        rules = next(
+            value
+            for value in detail["actuatorValues"]
+            if value["fieldId"] == "scheduleRules"
+        )
+        self.assertEqual(rules["visibility"], "visible")
+        self.assertEqual(rules["value"][1]["operatingMode"], "auto")
+        settings_catalog = self.client.get(
+            "/api/v1/value-settings",
+            base_url="https://localhost",
+        ).get_json()["actuators"]
+        self.assertIn(
+            "scheduleRules",
+            [value["fieldId"] for value in settings_catalog],
+        )
+
+        response = self.post_json(
+            "/api/v1/actuator-visibility",
+            {
+                "clientId": CLIENT_ID,
+                "actuatorId": "ir-relay-env-light-relay",
+                "fieldId": "scheduleRules",
+                "visibility": "settingsOnly",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        updated = self.client.get(
+            f"/api/v1/clients/{CLIENT_ID}",
+            base_url="https://localhost",
+        ).get_json()["client"]
+        updated_rules = next(
+            value
+            for value in updated["actuatorValues"]
+            if value["fieldId"] == "scheduleRules"
+        )
+        self.assertEqual(updated_rules["visibility"], "settingsOnly")
+
     def test_lock_stops_polling_and_invalidates_session(self):
         self.assertEqual(self.initialize().status_code, 200)
 

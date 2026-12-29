@@ -108,7 +108,8 @@ their forms. Current sensor values are shown individually according to their
 per-value visibility settings; the raw sensor JSON is not shown in the client
 cards.
 
-Open a client's **gear** menu to configure only that client's sensor values:
+Open a client's **gear** menu to configure only that client's sensor and
+actuator values:
 
 - **Aus** hides the value and pauses logging; existing history is retained.
 - **Ein** shows the current value and its name without recording history.
@@ -119,6 +120,10 @@ Open a client's **gear** menu to configure only that client's sensor values:
 - **Löschen** deletes that value's history and switches it to **Aus**.
 - Graphs and tables keep at most 10–1000 entries per value (100 by default).
   Each value can be shown at 25%, 50%, or 100% of the available card width.
+- Actuator values have independent visibility controls: **Im Client anzeigen**
+  shows them in the client card, while **Nur in Einstellungen** keeps them out
+  of the card but available in the gear menu. This does not change actuator
+  behavior on the ESP32.
 
 Settings and histories are encrypted in `data/controller-state.enc`.
 Collection starts on the next successful status response after selecting

@@ -6,6 +6,7 @@ const valueSettingsDialog = document.getElementById("value-settings-dialog");
 const valueSettingsTitle = document.getElementById("value-settings-title");
 const valueSettingsList = document.getElementById("value-settings-list");
 const valueSettingsFeedback = document.getElementById("value-settings-feedback");
+const actuatorSettingsList = document.getElementById("actuator-settings-list");
 const clientSettingsList = document.getElementById("client-settings-list");
 const certificateSettingsForm = document.getElementById(
   "certificate-settings-form",
@@ -352,18 +353,24 @@ function renderStatus(container, client) {
   const visibleValues = (client.sensorValues || []).filter(
     (value) => value.visibility !== "off",
   );
-  if (visibleValues.length === 0) {
+  const visibleActuatorValues = (client.actuatorValues || []).filter(
+    (value) => value.visibility === "visible",
+  );
+  if (visibleValues.length === 0 && visibleActuatorValues.length === 0) {
     container.append(
       createElement(
         "p",
         "client-list-message",
-        "Keine sichtbaren Sensorwerte konfiguriert.",
+        "Keine sichtbaren Sensor- oder Aktorwerte konfiguriert.",
       ),
     );
   } else {
     const grid = createElement("div", "sensor-value-grid");
     for (const value of visibleValues) {
       grid.append(createSensorValueCard(value));
+    }
+    for (const value of visibleActuatorValues) {
+      grid.append(createActuatorValueCard(value));
     }
     container.append(grid);
   }
@@ -615,6 +622,48 @@ function createSensorValueCard(value) {
   } else if (value.visibility === "table") {
     card.append(createValueTable(value));
   }
+  return card;
+}
+
+function formatActuatorValue(value) {
+  if (value.missing) return "—";
+  if (Array.isArray(value.value)) {
+    if (value.value.length === 0) return "Keine Zeitregeln";
+    return value.value.map((rule) => {
+      const duration = rule.runOnDurationMinutes === undefined
+        ? ""
+        : ` · ${rule.runOnDurationMinutes} min`;
+      return `${rule.startTime}–${rule.endTime}: ${rule.operatingMode}${duration}`;
+    }).join("; ");
+  }
+  if (typeof value.value === "boolean") {
+    return value.value ? "An" : "Aus";
+  }
+  if (value.value && typeof value.value === "object") {
+    return JSON.stringify(value.value);
+  }
+  return String(value.value ?? "—");
+}
+
+function createActuatorValueCard(value) {
+  const card = createElement("article", "sensor-value-card actuator-value-card");
+  card.style.gridColumn = "span 2";
+  if (value.missing) {
+    card.classList.add("is-missing");
+  }
+  card.append(
+    createElement(
+      "h4",
+      "sensor-value-title",
+      `${value.actuatorName} · ${value.valueLabel}`,
+    ),
+    createElement("p", "sensor-value-reading", formatActuatorValue(value)),
+    createElement(
+      "p",
+      "sensor-value-meta",
+      `${value.valueType || "Wert"} · Aktorwert`,
+    ),
+  );
   return card;
 }
 
@@ -945,6 +994,84 @@ function renderValueSettings(values) {
   }
 }
 
+function createActuatorVisibilityRow(value) {
+  const form = createElement(
+    "form",
+    "value-settings-row actuator-visibility-row",
+  );
+  const name = createElement("div", "value-settings-name", value.valueLabel);
+  name.append(
+    createElement("small", "", `${value.valueType || "Wert"} · ${value.fieldId}`),
+  );
+  const visibility = createSettingsSelect(
+    "Anzeige",
+    [
+      { value: "visible", label: "Im Client anzeigen" },
+      { value: "settingsOnly", label: "Nur in Einstellungen" },
+    ],
+    value.visibility,
+  );
+  const submit = createElement("button", "secondary-button", "Speichern");
+  submit.type = "submit";
+  const feedback = createElement("p", "value-settings-feedback");
+  feedback.setAttribute("aria-live", "polite");
+  form.append(name, visibility.label, submit, feedback);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    feedback.textContent = "Anzeigeeinstellung wird gespeichert …";
+    try {
+      const result = await postJson("/api/v1/actuator-visibility", {
+        clientId: value.clientId,
+        actuatorId: value.actuatorId,
+        fieldId: value.fieldId,
+        visibility: visibility.select.value,
+      });
+      valueSettingsFeedback.textContent = result.message;
+      await refreshClient(value.clientId);
+      await loadValueSettings(value.clientId, false);
+    } catch (error) {
+      feedback.textContent = `Speichern fehlgeschlagen: ${error.message}`;
+      feedback.classList.add("is-error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
+function renderActuatorSettings(values) {
+  actuatorSettingsList.replaceChildren();
+  if (values.length === 0) {
+    actuatorSettingsList.append(
+      createElement(
+        "p",
+        "client-list-message",
+        "Noch keine Aktorwerte vom Client empfangen.",
+      ),
+    );
+    return;
+  }
+  const groups = new Map();
+  for (const value of values) {
+    if (!groups.has(value.actuatorId)) {
+      groups.set(value.actuatorId, {
+        name: value.actuatorName,
+        values: [],
+      });
+    }
+    groups.get(value.actuatorId).values.push(value);
+  }
+  for (const group of groups.values()) {
+    const section = createElement("section", "value-settings-group");
+    section.append(createElement("h3", "", group.name));
+    for (const value of group.values) {
+      section.append(createActuatorVisibilityRow(value));
+    }
+    actuatorSettingsList.append(section);
+  }
+}
+
 function renderClientSettings(client) {
   clientSettingsList.replaceChildren();
   clientSettingsList.append(createSettingsForm(client));
@@ -963,6 +1090,9 @@ async function loadValueSettings(clientId, showLoading = true) {
     );
     valueSettingsList.replaceChildren(
       createElement("p", "client-list-message", "Messwerte werden geladen …"),
+    );
+    actuatorSettingsList.replaceChildren(
+      createElement("p", "client-list-message", "Aktorwerte werden geladen …"),
     );
   }
   try {
@@ -989,6 +1119,11 @@ async function loadValueSettings(clientId, showLoading = true) {
     renderValueSettings(
       settings.values.filter((value) => value.clientId === clientId),
     );
+    renderActuatorSettings(
+      (settings.actuators || []).filter(
+        (value) => value.clientId === clientId,
+      ),
+    );
   } catch (error) {
     const message = `Einstellungen konnten nicht geladen werden: ${error.message}`;
     clientSettingsList.replaceChildren(
@@ -998,6 +1133,9 @@ async function loadValueSettings(clientId, showLoading = true) {
       createElement("p", "client-list-message is-error", message),
     );
     valueSettingsList.replaceChildren(
+      createElement("p", "client-list-message is-error", message),
+    );
+    actuatorSettingsList.replaceChildren(
       createElement("p", "client-list-message is-error", message),
     );
   }

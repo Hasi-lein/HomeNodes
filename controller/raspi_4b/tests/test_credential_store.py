@@ -235,6 +235,35 @@ class EncryptedStateStoreTests(unittest.TestCase):
             "off",
         )
 
+    def test_actuator_visibility_is_encrypted_and_restored_after_unlock(self):
+        self.store.initialize(MASTER_PASSPHRASE)
+        self.assertEqual(
+            self.store.actuator_visibility(
+                "esp32-one",
+                "light-relay",
+                "scheduleRules",
+            ),
+            "visible",
+        )
+        self.store.update_actuator_visibility(
+            "esp32-one",
+            "light-relay",
+            "scheduleRules",
+            "settingsOnly",
+        )
+
+        self.store.lock()
+        self.store.unlock(MASTER_PASSPHRASE)
+
+        self.assertEqual(
+            self.store.actuator_visibility(
+                "esp32-one",
+                "light-relay",
+                "scheduleRules",
+            ),
+            "settingsOnly",
+        )
+
     def test_rejects_graph_entry_limits_outside_supported_range(self):
         self.store.initialize(MASTER_PASSPHRASE)
 

@@ -35,11 +35,15 @@ implemented.
   persist across reboot; `timed` is temporary and starts as `off` after reboot.
 - `off` ignores PIR detection; `on` keeps the relay on; `timed` switches on for
   1–1440 minutes and then returns to `auto`.
-- `auto` turns on for detected PIR motion inside the configured local-time
-  window. When the PIR output returns LOW, the configured run-on duration
-  starts; a new motion event restarts the delay.
-- The default automatic window is 06:00–22:00 Europe/Berlin. The default
-  run-on duration is 1 minute. Both settings persist in ESP32 NVS.
+- In `auto`, the last matching schedule rule determines whether the relay is
+  `on`, `off` or sensor-driven (`auto`). Rules are evaluated in array order,
+  so a later matching rule overrides an earlier one. Rules can cross midnight;
+  start times are inclusive and end times exclusive.
+- Outside matching rules, sensor-driven `auto` operation remains active.
+  When the PIR output returns LOW, the selected run-on duration starts; a new
+  motion event restarts the delay. The default run-on duration is 1 minute.
+  An `auto` rule may override it with its own duration; otherwise the default
+  is used. Both settings persist in ESP32 NVS.
 - The DHT20 is sampled every 10 seconds and does not gate the relay.
 - Automatic control requires a synchronized clock. Local PIR and relay control
   continues without Wi-Fi.
@@ -70,35 +74,52 @@ Paste the certificate and private key into their matching PEM blocks in local
 `secrets.h`. Keep the private key private. Trust the certificate in a browser
 or API client; do not disable certificate verification.
 
-Open `https://<CLIENT_ID>.local/` for the mobile-first UI. It refreshes all
-status values every five seconds and provides controls for `off`, `on`, `auto`,
-`timed`, the automatic time window, and the automatic run-on duration. Sign in
-with the API credentials when prompted.
+Open `https://<CLIENT_ID>.local/` for the mobile-first UI. It refreshes status
+every five seconds and provides controls for `off`, `on`, `auto`, `timed`, a
+default run-on duration, and an ordered list of up to eight schedule rules.
+Each rule has a start/end time, an operating mode (`on`, `off` or `auto`), and
+an optional run-on duration for `auto`. Sign in with the API credentials when
+prompted.
 
 The API uses Basic Authentication over HTTPS:
 
-- `GET /api/v1/status` — device, clock, PIR, DHT20, mode, schedule and relay.
-  Each sensor reports its measurements in a `values` array. The PIR value uses
+- `GET /api/v1/status` — device, clock, sensors, actuator state and settings.
+  Each sensor reports measurements in a `values` array. The PIR value uses
   type `bool`; DHT20 measurements use type `float`. Values are strings for a
   consistent display format, and are `null` while the DHT20 reading is stale.
-  For example:
+  The relay is represented in `actuators[]`; its current state and configurable
+  settings are separate. The schedule setting is an ordered array, for example:
 
   ```json
   {
-    "id": "ir-relay-env-climate",
-    "name": "Temperatur und Luftfeuchtigkeit",
-    "type": "DHT20",
-    "status": "on",
-    "values": [
-      {"name": "Luftfeuchtigkeit", "type": "float", "value": "63.88006"},
-      {"name": "Temperatur (°C)", "type": "float", "value": "21.90208"}
-    ]
+    "actuators": [{
+      "id": "ir-relay-env-light-relay",
+      "name": "Lichtrelais",
+      "type": "relay",
+      "state": {"type": "bool", "value": true},
+      "settings": [
+        {"id": "mode", "name": "Betriebsmodus", "type": "enum",
+         "value": "auto", "options": ["on", "off", "auto"]},
+        {"id": "defaultRunOnDurationMinutes", "name": "Standard-Nachlaufzeit",
+         "type": "integer", "value": 1, "unit": "min", "min": 0, "max": 1440},
+        {"id": "scheduleRules", "name": "Zeitregeln", "type": "schedule",
+         "value": [
+           {"startTime": "06:00", "endTime": "18:00", "operatingMode": "auto"},
+           {"startTime": "18:00", "endTime": "22:00", "operatingMode": "on"},
+           {"startTime": "22:00", "endTime": "06:00", "operatingMode": "off"}
+         ]}
+      ]
+    }]
   }
   ```
 - `POST /api/v1/light` — `{"mode":"off"}`, `{"mode":"on"}`,
   `{"mode":"auto"}` or `{"mode":"timed","durationMinutes":15}`.
-- `POST /api/v1/settings` — `{"autoStartHour":6,"autoEndHour":22}` or
-  `{"automaticOnDurationMinutes":1}`.
+- `POST /api/v1/settings` — the new format is
+  `{"defaultRunOnDurationMinutes":1,"scheduleRules":[...]}`. Up to eight rules
+  are accepted. An `auto` rule may include `runOnDurationMinutes`; other modes
+  must omit it. The former `autoStartHour`, `autoEndHour` and
+  `automaticOnDurationMinutes` settings remain accepted for compatibility.
+  Legacy stored settings are migrated to an equivalent schedule on boot.
 
 Settings are persisted before they take effect. Invalid requests return HTTP
 400; NVS failures return HTTP 503.

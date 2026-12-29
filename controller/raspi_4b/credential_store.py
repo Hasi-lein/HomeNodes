@@ -27,6 +27,7 @@ MAX_VALUE_GRAPH_ENTRIES = 1000
 DEFAULT_VALUE_WIDTH_PERCENT = 50
 VALUE_WIDTH_OPTIONS = (25, 50, 100)
 VALUE_VISIBILITY_OPTIONS = ("off", "on", "graph", "table")
+ACTUATOR_VISIBILITY_OPTIONS = ("visible", "settingsOnly")
 KDF_SALT_BYTES = 16
 GCM_NONCE_BYTES = 12
 KDF_N = 2**15
@@ -346,6 +347,51 @@ class EncryptedStateStore:
             )
             return [dict(entry) for entry in history]
 
+    def actuator_visibility(
+        self,
+        client_id: str,
+        actuator_id: str,
+        field_id: str,
+    ) -> str:
+        with self._lock:
+            state = self._require_state()
+            return (
+                state.get("actuatorVisibility", {})
+                .get(client_id, {})
+                .get(actuator_id, {})
+                .get(field_id, "visible")
+            )
+
+    def update_actuator_visibility(
+        self,
+        client_id: str,
+        actuator_id: str,
+        field_id: str,
+        visibility: str,
+    ) -> None:
+        if (
+            not isinstance(actuator_id, str)
+            or not actuator_id
+            or len(actuator_id) > 128
+            or not isinstance(field_id, str)
+            or not field_id
+            or len(field_id) > 128
+            or visibility not in ACTUATOR_VISIBILITY_OPTIONS
+        ):
+            raise ValueError("Aktor-Sichtbarkeit ist ungültig")
+        with self._lock:
+            state = self._require_state()
+            updated_state = dict(state)
+            actuator_visibility = copy.deepcopy(
+                state.get("actuatorVisibility", {})
+            )
+            actuator_visibility.setdefault(client_id, {}).setdefault(
+                actuator_id, {}
+            )[field_id] = visibility
+            updated_state["actuatorVisibility"] = actuator_visibility
+            self._persist_state(updated_state)
+            self._state = updated_state
+
     def update_value_settings(
         self,
         client_id: str,
@@ -578,7 +624,12 @@ class EncryptedStateStore:
                 )
         value_settings = state.get("valueSettings", {})
         value_history = state.get("valueHistory", {})
-        if not isinstance(value_settings, dict) or not isinstance(value_history, dict):
+        actuator_visibility = state.get("actuatorVisibility", {})
+        if (
+            not isinstance(value_settings, dict)
+            or not isinstance(value_history, dict)
+            or not isinstance(actuator_visibility, dict)
+        ):
             raise EncryptedStateError(
                 "Decrypted controller state has invalid value settings"
             )
@@ -633,6 +684,22 @@ class EncryptedStateStore:
                         raise EncryptedStateError(
                             "Decrypted controller state has invalid value history"
                         )
+        for actuators in actuator_visibility.values():
+            if not isinstance(actuators, dict):
+                raise EncryptedStateError(
+                    "Decrypted controller state has invalid actuator visibility"
+                )
+            for fields in actuators.values():
+                if (
+                    not isinstance(fields, dict)
+                    or any(
+                        visibility not in ACTUATOR_VISIBILITY_OPTIONS
+                        for visibility in fields.values()
+                    )
+                ):
+                    raise EncryptedStateError(
+                        "Decrypted controller state has invalid actuator visibility"
+                    )
 
     @staticmethod
     def _derive_key(passphrase: str, salt: bytes) -> bytearray:

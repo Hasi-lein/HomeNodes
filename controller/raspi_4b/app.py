@@ -403,6 +403,73 @@ def create_app(
             )
         return entries
 
+    def actuator_value_entries(
+        client_id: str,
+        status_data: object,
+    ) -> list[dict[str, object]]:
+        actuators = (
+            status_data.get("actuators")
+            if isinstance(status_data, dict)
+            else None
+        )
+        if not isinstance(actuators, list):
+            return []
+        entries: list[dict[str, object]] = []
+        for actuator in actuators:
+            if not isinstance(actuator, dict):
+                continue
+            actuator_id = actuator.get("id")
+            if not isinstance(actuator_id, str) or not actuator_id:
+                continue
+            actuator_name = actuator.get("name")
+            if not isinstance(actuator_name, str) or not actuator_name:
+                actuator_name = actuator_id
+            fields: list[dict[str, object]] = []
+            state = actuator.get("state")
+            if isinstance(state, dict):
+                fields.append(
+                    {
+                        "id": "state",
+                        "name": "Zustand",
+                        "type": state.get("type", "unknown"),
+                        "value": state.get("value"),
+                    }
+                )
+            settings = actuator.get("settings")
+            if isinstance(settings, list):
+                fields.extend(
+                    setting
+                    for setting in settings
+                    if isinstance(setting, dict)
+                )
+            for field in fields:
+                field_id = field.get("id")
+                if not isinstance(field_id, str) or not field_id:
+                    continue
+                field_name = field.get("name")
+                if not isinstance(field_name, str) or not field_name:
+                    field_name = field_id
+                entries.append(
+                    {
+                        "clientId": client_id,
+                        "entityType": "actuator",
+                        "actuatorId": actuator_id,
+                        "actuatorName": actuator_name,
+                        "fieldId": field_id,
+                        "valueLabel": field_name,
+                        "valueType": field.get("type", "unknown"),
+                        "value": field.get("value"),
+                        "options": field.get("options", []),
+                        "missing": "value" not in field or field.get("value") is None,
+                        "visibility": encrypted_state.actuator_visibility(
+                            client_id,
+                            actuator_id,
+                            field_id,
+                        ),
+                    }
+                )
+        return entries
+
     def client_payload(
         client_id: str,
         details: dict[str, object],
@@ -444,6 +511,11 @@ def create_app(
                     status_body,
                     include_history,
                 )
+                if unlocked
+                else []
+            ),
+            "actuatorValues": (
+                actuator_value_entries(client_id, status_body)
                 if unlocked
                 else []
             ),
@@ -509,6 +581,7 @@ def create_app(
             and CLIENT_ID_PATTERN.fullmatch(client_id)
         )
         values = []
+        actuator_values = []
         for client_id in sorted(client_ids):
             status_entry = statuses.get(client_id, {})
             status_data = (
@@ -533,6 +606,9 @@ def create_app(
                     include_history=True,
                 )
             )
+            actuator_values.extend(
+                actuator_value_entries(client_id, status_data)
+            )
         values.sort(
             key=lambda item: (
                 item["clientName"],
@@ -543,6 +619,7 @@ def create_app(
         return jsonify(
             {
                 "values": values,
+                "actuators": actuator_values,
                 "minimumEntries": MIN_VALUE_GRAPH_ENTRIES,
                 "maximumEntries": MAX_VALUE_GRAPH_ENTRIES,
                 "widthOptions": VALUE_WIDTH_OPTIONS,
@@ -603,6 +680,46 @@ def create_app(
                     else "Messwert-Einstellungen gespeichert."
                 ),
             }
+        )
+
+    @app.post("/api/v1/actuator-visibility")
+    def update_actuator_visibility():
+        if not _same_origin_https_request():
+            return jsonify({"error": "Same-origin HTTPS request required"}), 403
+        if not _has_unlock_session(app):
+            return jsonify({"error": "Unlock the controller first"}), 423
+        payload = _json_object()
+        if payload is None:
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        if set(payload) != {
+            "clientId",
+            "actuatorId",
+            "fieldId",
+            "visibility",
+        }:
+            return jsonify({"error": "Invalid actuator visibility fields"}), 400
+        client_id = payload["clientId"]
+        if (
+            not isinstance(client_id, str)
+            or not CLIENT_ID_PATTERN.fullmatch(client_id)
+        ):
+            return jsonify({"error": "Invalid client ID"}), 400
+        try:
+            encrypted_state.update_actuator_visibility(
+                client_id,
+                payload["actuatorId"],
+                payload["fieldId"],
+                payload["visibility"],
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOG.error(
+                "Could not update actuator visibility for %s: %s",
+                client_id,
+                error,
+            )
+            return jsonify({"error": str(error)}), 400
+        return jsonify(
+            {"message": "Aktor-Anzeigeeinstellung gespeichert."}
         )
 
     @app.post("/api/v1/clients/<client_id>/certificate")
